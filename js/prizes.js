@@ -190,25 +190,32 @@ function makeCapsule() {
 }
 function makeBasket() { const g = new THREE.Group(), b = mesh(new THREE.SphereGeometry(0.62, 48, 32), makeBasket.m ??= std({ map: basket.map(), bumpMap: basket.bump(), bumpScale: 1.2, roughness: 0.62 }), 0, 0.62, 0); b.rotation.set(0.5, 0.7, 0.3); g.add(b); return g; }
 
-// price は想定販売価格。weight/size は掴み判定用パラメータ（既存仕様）
+// price: 想定販売価格 / g: 実重量(グラム) / slip: 形と表面の掴みにくさ(1=掴みやすい布) / com: 見た目の中心からの重心のずれ
+// 重さの根拠は docs/research2.md。カプセル・菓子箱・小型バスケットボールは資料がなく仮の値。
 export const PRIZES = [
-  { name: 'ピンクくまぬいぐるみ', price: 1800, weight: 0.75, size: 0.95, shape: 'hull', soft: 1, make: () => makeBear(0xe9a0b2, 0xc22f3a) },
-  { name: '水色ねこぬいぐるみ', price: 1500, weight: 0.65, size: 0.9, shape: 'hull', soft: 1, make: makeCat },
-  { name: 'フィギュアBOX', price: 3200, weight: 1.25, size: 1.0, shape: 'box', dim: [1.15, 1.62, 0.95], make: () => makeFigureBox() },
-  { name: 'でかカプセル', price: 900, weight: 0.45, size: 0.85, shape: 'ball', r: 0.62, make: makeCapsule },
-  { name: 'ミントくまぬいぐるみ', price: 2000, weight: 0.85, size: 0.95, shape: 'hull', soft: 1, make: () => makeBear(0x8fcdb4, 0xf0b63a) },
-  { name: '見習い魔法使いフィギュア', price: 2800, weight: 0.95, size: 0.9, shape: 'hull', make: makeFigure },
-  { name: 'マフラーペンギンぬいぐるみ', price: 1700, weight: 0.8, size: 0.95, shape: 'hull', soft: 1, make: makePenguin },
-  { name: 'ザクチップBIGパック', price: 1200, weight: 0.9, size: 0.95, shape: 'box', dim: [1.4, 1.1, 0.78], make: makeSnack },
-  { name: 'ミニバスケットボール', price: 1000, weight: 0.7, size: 0.85, shape: 'ball', r: 0.62, make: makeBasket },
+  { name: 'ピンクくまぬいぐるみ', price: 1800, g: 320, slip: 1.0, com: [0, 0.08], size: 0.95, shape: 'hull', soft: 1, make: () => makeBear(0xe9a0b2, 0xc22f3a) },
+  { name: '水色ねこぬいぐるみ', price: 1500, g: 260, slip: 1.0, com: [0.06, 0], size: 0.9, shape: 'hull', soft: 1, make: makeCat },
+  { name: 'フィギュアBOX', price: 3200, g: 480, slip: 1.3, com: [-0.1, -0.05], size: 1.0, shape: 'box', dim: [1.15, 1.62, 0.95], make: () => makeFigureBox() },
+  { name: 'でかカプセル', price: 900, g: 120, slip: 2.0, com: [0, 0], size: 0.85, shape: 'ball', r: 0.62, make: makeCapsule },
+  { name: 'ミントくまぬいぐるみ', price: 2000, g: 350, slip: 1.0, com: [0, 0.08], size: 0.95, shape: 'hull', soft: 1, make: () => makeBear(0x8fcdb4, 0xf0b63a) },
+  { name: '見習い魔法使いフィギュア', price: 2800, g: 290, slip: 1.4, com: [0.08, 0.05], size: 0.9, shape: 'hull', make: makeFigure },
+  { name: 'マフラーペンギンぬいぐるみ', price: 1700, g: 300, slip: 1.0, com: [0, 0.05], size: 0.95, shape: 'hull', soft: 1, make: makePenguin },
+  { name: 'ザクチップBIGパック', price: 1200, g: 280, slip: 1.3, com: [0.05, 0], size: 0.95, shape: 'box', dim: [1.4, 1.1, 0.78], make: makeSnack },
+  { name: 'ミニバスケットボール', price: 1000, g: 320, slip: 1.3, com: [0, 0], size: 0.85, shape: 'ball', r: 0.62, make: makeBasket },
 ];
+/** フック台用: 景品の上に立つ D リング。穴は左右(x)方向を向く */
+export const RING = { r: 0.26, wire: 0.034, lift: 0.3 };
+export function makeRing(top) {
+  const g = new THREE.Group(), red = phy({ color: 0xe8362a, roughness: 0.3, clearcoat: 1 }), strap = std({ color: 0xf4ead8, roughness: 0.8 }); g.userData.noHull = true; g.position.y = top;
+  const t = mesh(new THREE.TorusGeometry(RING.r, RING.wire, 12, 36), red, 0, RING.lift, 0); t.rotation.y = Math.PI / 2; const w = mesh(new THREE.BoxGeometry(0.2, 0.05, 0.34), strap, 0, 0.0, 0); g.add(t, w, mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.3, 14).rotateX(Math.PI / 2), strap, 0, 0.045, 0)); return g;
+}
 export const BRIDGE_DIM = [1.25, 2.5, 0.95];
 export const makeBridgeBox = () => makeFigureBox(...BRIDGE_DIM);
 
 /** 衝突形状用: 64 方向の最遠点だけを残した軽い凸包（全頂点を渡すと物理計算が極端に重くなる） */
 export function hullPoints(obj) {
   obj.updateMatrixWorld(true); const inv = obj.matrixWorld.clone().invert(), v = new THREE.Vector3(), all = [];
-  obj.traverse(o => { if (!o.isMesh || o.geometry.isInstancedBufferGeometry || o.geometry.type === 'PlaneGeometry') return; const p = o.geometry.attributes.position, m = inv.clone().multiply(o.matrixWorld); for (let i = 0; i < p.count; i += 3) { v.fromBufferAttribute(p, i).applyMatrix4(m); all.push(v.x, v.y, v.z); } });
+  obj.traverse(o => { if (!o.isMesh || o.parent.userData.noHull || o.geometry.isInstancedBufferGeometry || o.geometry.type === 'PlaneGeometry') return; const p = o.geometry.attributes.position, m = inv.clone().multiply(o.matrixWorld); for (let i = 0; i < p.count; i += 3) { v.fromBufferAttribute(p, i).applyMatrix4(m); all.push(v.x, v.y, v.z); } });
   const pick = new Set(), N = 64;
   for (let k = 0; k < N; k++) { const y = 1 - 2 * k / (N - 1), r = Math.sqrt(1 - y * y), a = k * 2.39996, dx = Math.cos(a) * r, dz = Math.sin(a) * r; let best = -1e9, bi = 0; for (let i = 0; i < all.length; i += 3) { const d = all[i] * dx + all[i + 1] * y + all[i + 2] * dz; if (d > best) { best = d; bi = i; } } pick.add(bi); }
   return new Float32Array([...pick].flatMap(i => [all[i], all[i + 1], all[i + 2]]));

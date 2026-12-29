@@ -10,7 +10,7 @@ h1{font:400 clamp(17px,5vw,24px)/1.1 "Dela Gothic One",sans-serif;margin:0;color
 .led{margin:0;display:flex;background:#0f0b0a;border-radius:7px;padding:4px 10px;gap:14px;box-shadow:inset 0 0 0 1px #4a3b36,inset 0 2px 6px #000}
 .led div{display:flex;align-items:baseline;gap:6px}.led dt{white-space:nowrap;font-size:11px;color:#b9a79d}
 .led dd{margin:0;font:700 17px/1.3 ui-monospace,"SF Mono",Menlo,monospace;color:var(--amber);text-shadow:0 0 8px #ff8a1f99;font-variant-numeric:tabular-nums;min-width:2.6em;text-align:right}
-#modes{display:grid;grid-template-columns:repeat(4,1fr);gap:5px;padding:0 10px 7px}
+#modes{display:grid;grid-template-columns:repeat(5,1fr);gap:4px;padding:0 10px 7px}
 #modes button{text-wrap:balance;padding:0 2px;min-height:44px;border-radius:9px;background:#382e30;color:#e6d9d0;font-size:clamp(11px,3.05vw,14px);line-height:1.2}
 #modes [aria-pressed=true]{background:var(--red);color:#fff}
 #modes button:disabled{opacity:.55}

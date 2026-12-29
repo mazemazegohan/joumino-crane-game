@@ -1,10 +1,11 @@
 import * as THREE from 'three';
 import RAPIER from 'rapier';
 import { Cabinet, buildEnvironment, metal, mesh, rbox, cyl, HX, HZ, TOP, CHUTE } from './cabinet.js';
-import { Crane, REST_Y, MIN_Y } from './crane.js';
-import { PRIZES, BRIDGE_DIM, makeBridgeBox, hullPoints, furMeshes } from './prizes.js';
+import { Crane, REST_Y, MIN_Y, HOOK } from './crane.js';
+import { PRIZES, BRIDGE_DIM, RING, makeRing, makeBridgeBox, hullPoints, furMeshes } from './prizes.js';
 import { canvasTex } from './textures.js';
 import { audio } from './audio.js';
+import { armForce, judge, hookNeed, ceiling, BRIDGE_STEP } from './balance.js';
 
 const $ = id => document.getElementById(id), clamp = THREE.MathUtils.clamp, yen = n => '¥' + n.toLocaleString(), V = (x, y, z) => new THREE.Vector3(x, y, z), R = (a, b) => a + Math.random() * (b - a);
 const DEBUG = new URLSearchParams(location.search).get('debug'); // 開発用: shot=手動描画 / logic=描画なし
@@ -37,6 +38,8 @@ function resize() { const w = stage.clientWidth, h = stage.clientHeight; if (!w 
 new ResizeObserver(resize).observe(stage);
 
 // ================= 物理 =================
+const _p = V(), _q = new THREE.Quaternion(), _e = V(), _d = new THREE.Quaternion(), _m = new THREE.Matrix4(), ONE = V(1, 1, 1);
+const TUNE = { takoR: 0.3, takoRim: 0.09, ballR: 0.36, ballRim: 0.15, ballX: 0.75, ballZ: 0.5, pins: [[1.3, 0.5], [1.3, 0], [1.3, 1], [0.75, 1.2], [0.75, -0.3], [1.6, 1.75], [1.6, 2.55]] };
 const G_PLAY = 26; let world, dyn = [];
 const fixed = (hx, hy, hz, x, y, z, o = {}) => world.createCollider(RAPIER.ColliderDesc.cuboid(hx, hy, hz).setTranslation(x, y, z).setFriction(o.f ?? 0.7).setRestitution(o.r ?? 0.1));
 function newWorld(hasChute) {
@@ -54,45 +57,65 @@ function addBody(model, spec, x, y, z, rotY = 0) {
   else if (spec.shape === 'box') { model.position.y -= spec.dim[1] / 2; const d = spec.dim.map(v => v / 2 - 0.02); desc = RAPIER.ColliderDesc.roundCuboid(...d, 0.02); }
   else { const pts = hullPoints(model); for (let i = 0; i < pts.length; i += 3) box.expandByPoint(V(pts[i], pts[i + 1], pts[i + 2])); const cy = (box.min.y + box.max.y) * 0.44; for (let i = 1; i < pts.length; i += 3) pts[i] -= cy; model.position.y -= cy; desc = RAPIER.ColliderDesc.convexHull(pts); spec = { ...spec, base: cy }; }
   obj.add(model); const base = spec.base ?? (spec.r || spec.dim[1] / 2);
-  const q = new THREE.Quaternion().setFromAxisAngle(V(0, 1, 0), rotY), body = world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setTranslation(x, y + base, z).setRotation(q).setLinearDamping(spec.ld ?? 0.15).setAngularDamping(spec.ad ?? 0.9).setCcdEnabled(true));
+  const q = new THREE.Quaternion().setFromAxisAngle(V(0, 1, 0), rotY), body = world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setTranslation(x, y + base, z).setRotation(q).setLinearDamping(spec.ld ?? 0.15).setAngularDamping(spec.ad ?? 0.9).setCcdEnabled(!spec.scoop));
   const col = world.createCollider(desc.setDensity(1).setFriction(spec.fr ?? (spec.soft ? 0.95 : 0.55)).setRestitution(spec.re ?? (spec.soft ? 0.08 : 0.15)), body);
+  if (spec.g) { col.setMass(spec.g / 300); } // 実重量に比例した質量（300g を 1 とする）
   prizeRoot.add(obj); const t = { ...spec, obj, body, col, base, taken: false, home: V(x, y + base, z), p: V(x, y + base, z), q: q.clone(), pp: V(x, y + base, z), pq: q.clone(), vy: 0 }; dyn.push(t); return t;
 }
 function removeBody(t) { world.removeRigidBody(t.body); t.body = null; prizeRoot.remove(t.obj); dyn = dyn.filter(d => d !== t); }
 
 // ================= ゲーム状態 =================
 const MODES = {
-  normal: { label: '通常クレーン', chute: true, desc: '景品をつかんで、左手前の落とし口へ運ぼう。' },
-  ball: { label: 'ボール穴落とし', chute: false, desc: 'ボールをつかむと右の台へ運ぶよ。金色の穴に落ちれば獲得。' },
-  takoyaki: { label: 'たこ焼き', chute: false, desc: '玉をすくって、金色の当たり穴に入れよう。' },
-  bridge: { label: '橋渡し', chute: false, desc: '2本の棒に乗った箱をずらして、すき間から落とそう。' },
+  normal: { label: '通常クレーン', chute: true, arm: 'claw', desc: '景品をつかんで、左手前の落とし口へ運ぼう。' },
+  ball: { label: 'ボール穴落とし', arm: 'scoop', desc: 'ボールをすくって、坂の上で放そう。跳ねて金色の穴に入れば獲得。' },
+  takoyaki: { label: 'たこ焼き', arm: 'scoop', desc: '玉をすくって、18個のうち1つの当たり穴に入れよう。' },
+  bridge: { label: '橋渡し', arm: 'claw', desc: '2本の棒に乗った箱をずらして、すき間から落とそう。' },
+  hook: { label: 'フック釣り', chute: true, arm: 'hook', desc: '鎖を揺らし、輪の左側からフックを通して釣り上げよう。' },
 };
-let mode = 'normal', prizeRoot = new THREE.Group(), deco = new THREE.Group(), targets = [], spent = 0, won = [], spentByMode = {}, busy = false, holes = [], modePrize = null, bridge = null, hold = null, guide = null, pushing = false, startPos = V();
+let mode = 'normal', prizeRoot = new THREE.Group(), deco = new THREE.Group(), targets = [], spent = 0, won = [], credit = {}, busy = false, holes = [], modePrize = null, bridge = null, hold = null, guide = null, pushing = false, balls = null, jawBodies = [], lastPlay = {};
 scene.add(prizeRoot, deco);
-const LIM = { x: 3.31, z0: -2, z1: 2.03 };
+const LIM = { x: 3.31, z0: -2, z1: 2.03 }, PIT = { x0: -3.3, x1: -1.45 }, BD = { x0: -0.35, x1: HX - 0.02, z0: -1.15, z1: HZ - 0.03, y: 0.92, s: 0.075 };
+const boardY = x => BD.y + (x - BD.x0) * BD.s, xMin = () => MODES[mode].arm === 'scoop' ? PIT.x0 : -LIM.x, xMax = () => MODES[mode].arm === 'scoop' ? PIT.x1 : LIM.x, restY = () => MODES[mode].arm === 'hook' ? 5.5 : REST_Y;
 const setMsg = t => { $('msg').textContent = t; };
 const updateStats = () => { $('spent').textContent = yen(spent); $('won').textContent = won.length + '個'; };
 const showInfo = t => { $('prizeInfo').textContent = t; };
 
+/** 盤面を右上がりの坂にする（外れた玉は左のプールへ転がって戻る） */
+function shear(g, minY = -1) { const p = g.attributes.position; for (let i = 0; i < p.count; i++) if (p.getY(i) > minY) p.setY(i, p.getY(i) + (p.getX(i) - BD.x0) * BD.s); g.computeVertexNormals(); return g; }
 function plate(x0, x1, z0, z1, y, list, mat, thick = 0.12, wallMat) {
   const s = new THREE.Shape([[x0, -z0], [x1, -z0], [x1, -z1], [x0, -z1]].map(p => new THREE.Vector2(...p))); for (const h of list) { const p = new THREE.Path(); p.absarc(h.x, -h.z, h.r, 0, Math.PI * 2, true); s.holes.push(p); }
-  const g = new THREE.ExtrudeGeometry(s, { depth: thick, bevelEnabled: false, curveSegments: 20 }).rotateX(-Math.PI / 2).translate(0, y - thick, 0); deco.add(mesh(g, mat));
+  const g = new THREE.ExtrudeGeometry(s, { depth: thick, bevelEnabled: false, curveSegments: 20 }).rotateX(-Math.PI / 2).translate(0, y - thick, 0); shear(g); deco.add(mesh(g, mat));
   const p = g.attributes.position, idx = new Uint32Array(p.count).map((_, i) => i); world.createCollider(RAPIER.ColliderDesc.trimesh(new Float32Array(p.array), idx).setRestitution(0.62).setFriction(0.35));
-  const pw = (w, d, x, z) => deco.add(mesh(new THREE.BoxGeometry(w, y - 0.02, d), wallMat, x, (y - 0.02) / 2, z)); pw(x1 - x0, 0.06, (x0 + x1) / 2, z0 + 0.03); pw(x1 - x0, 0.06, (x0 + x1) / 2, z1 - 0.03); pw(0.06, z1 - z0, x0 + 0.03, (z0 + z1) / 2); pw(0.06, z1 - z0, x1 - 0.03, (z0 + z1) / 2);
+  const pw = (w, d, x, z) => deco.add(mesh(shear(new THREE.BoxGeometry(w, y - 0.02, d).translate(x, (y - 0.02) / 2, z), 0.3), wallMat)); pw(x1 - x0, 0.06, (x0 + x1) / 2, z0 + 0.03); pw(x1 - x0, 0.06, (x0 + x1) / 2, z1 - 0.03); pw(0.06, z1 - z0, x0 + 0.03, (z0 + z1) / 2); pw(0.06, z1 - z0, x1 - 0.03, (z0 + z1) / 2);
 }
 const fenceM = new THREE.MeshPhysicalMaterial({ color: 0xffe9e0, transparent: true, opacity: 0.18, roughness: 0.05, clearcoat: 1, depthWrite: false }), fenceE = new THREE.MeshStandardMaterial({ color: 0xffb7a8, emissive: 0xff6b52, emissiveIntensity: 0.3 });
-function fence(w, h, d, x, y, z) { deco.add(mesh(new THREE.BoxGeometry(w, h, d), fenceM, x, y + h / 2, z, false), mesh(new THREE.BoxGeometry(w + 0.01, 0.035, d + 0.01), fenceE, x, y + h, z, false)); fixed(w / 2, h / 2 + 1, d / 2, x, y + h / 2 + 1, z, { f: 0.1, r: 0.3 }); }
-const ballGeo = new THREE.SphereGeometry(0.27, 28, 20), BALL = { name: 'ボール', price: 0, weight: 0.25, size: 0.55, kind: 'ball', shape: 'ball', r: 0.27, fr: 0.3, ld: 0.25, ad: 0.8 };
+function fence(w, h, d, x, y, z, up = 1) { deco.add(mesh(new THREE.BoxGeometry(w, h, d), fenceM, x, y + h / 2, z, false), mesh(new THREE.BoxGeometry(w + 0.01, 0.035, d + 0.01), fenceE, x, y + h, z, false)); fixed(w / 2, (h + up) / 2, d / 2, x, y + (h + up) / 2, z, { f: 0.1, r: 0.3 }); }
+const ballGeo = new THREE.SphereGeometry(0.27, 28, 20), BALL = { name: 'ボール', price: 0, g: 2.7, scoop: true, size: 0.55, kind: 'ball', shape: 'ball', r: 0.27, fr: 0.25, ld: 0.6, ad: 2.5, re: 0.45 };
 function seamTex() { return canvasTex(256, 128, (x, w, h) => { x.fillStyle = '#fff'; x.fillRect(0, 0, w, h); x.fillStyle = '#e8463a'; x.save(); x.translate(64, 64); x.beginPath(); x.arc(0, 0, 13, 0, 7); x.fill(); x.fillStyle = '#fff'; x.font = '900 17px sans-serif'; x.textAlign = 'center'; x.fillText('玉', 0, 6); x.restore(); x.fillStyle = 'rgba(0,0,0,.10)'; x.fillRect(0, 63, w, 2); }); }
-let ballMats = {};
-function ballMat(kind, i) { return ballMats[kind + i] ??= kind === 'ball' ? new THREE.MeshPhysicalMaterial({ color: [0xd8392e, 0xf0b02c, 0x2a8fbd, 0xf5efe4, 0x3b9a68][i], roughness: 0.22, clearcoat: 1, clearcoatRoughness: 0.06 }) : new THREE.MeshPhysicalMaterial({ map: ballMat.t ??= seamTex(), color: [0xffffff, 0xffb35c][i % 2], roughness: 0.45, sheen: 0.4 }); }
+const ballMats = {}, BALL_N = 72;
+const ballMat = kind => ballMats[kind] ??= kind === 'ball' ? new THREE.MeshPhysicalMaterial({ roughness: 0.22, clearcoat: 1, clearcoatRoughness: 0.06 }) : new THREE.MeshPhysicalMaterial({ map: seamTex(), roughness: 0.45, sheen: 0.4 });
+/** プールの傾いた縁。端の玉もアームの届く所へ集める */
+function skirt(w, len, x, z, ry, mat) { const a = 0.62, m = mesh(new THREE.BoxGeometry(w, 0.06, len), mat, x, 0.36, z, false); m.rotation.set(0, ry, 0); m.rotateX(-a); deco.add(m); m.updateMatrixWorld(); world.createCollider(RAPIER.ColliderDesc.cuboid(w / 2, 0.03, len / 2).setTranslation(x, 0.36, z).setRotation(m.quaternion).setFriction(0.1)); }
+function spawnBalls() {
+  const pal = (mode === 'ball' ? [0xd8392e, 0xf0b02c, 0x2a8fbd, 0xf5efe4, 0x3b9a68] : [0xffffff, 0xffb35c]).map(c => new THREE.Color(c)); balls = new THREE.InstancedMesh(ballGeo, ballMat(mode), BALL_N); balls.castShadow = balls.receiveShadow = true; balls.frustumCulled = false; prizeRoot.add(balls);
+  for (let i = 0; i < BALL_N; i++) { const k = i % 48, l = (i / 48) | 0, t = addBody(new THREE.Group(), BALL, -3.85 + (k % 6) * 0.59 + R(-0.02, 0.02), 0.1 + l * 0.6, -2.1 + ((k / 6) | 0) * 0.6 + R(-0.02, 0.02)); balls.setColorAt(i, pal[i % pal.length]); t.idx = i; t.q.set(R(-1, 1), R(-1, 1), R(-1, 1), 1).normalize(); t.body.setRotation(t.q, true); targets.push(t); }
+}
+/** すくい型アームの当たり判定。玉は本当にこの器の中に乗って運ばれる */
+function buildJaws() {
+  jawBodies = crane.jaws.map(j => { const b = world.createRigidBody(RAPIER.RigidBodyDesc.kinematicPositionBased().setTranslation(0, REST_Y, 0)); const put = d => world.createCollider(d.setFriction(0.25).setRestitution(0.05), b);
+    for (const q of j.plates) put(RAPIER.ColliderDesc.cuboid(...q.h).setTranslation(q.x, q.y, q.z).setRotation({ x: 0, y: 0, z: Math.sin(q.rot / 2), w: Math.cos(q.rot / 2) })); for (const c of j.cheeks) put(RAPIER.ColliderDesc.convexHull(c)); return { b, j }; }); moveJaws(true);
+}
+function moveJaws(snap) { for (const { b, j } of jawBodies) { j.g.matrixWorld.decompose(_p, _q, _e); if (snap) { b.setTranslation(_p, true); b.setRotation(_q, true); } b.setNextKinematicTranslation(_p); b.setNextKinematicRotation(_q); } }
 
 function setup() {
-  hold = guide = bridge = null; targets = []; holes = []; dyn = []; scene.remove(prizeRoot); prizeRoot = new THREE.Group(); scene.add(prizeRoot); deco.clear();
-  const M = MODES[mode]; cabinet.setMode(M.chute); newWorld(M.chute); crane.pos.set(0, REST_Y, 0); crane.prev.copy(crane.pos); crane.setOpenAll(1); modePrize = null;
+  hold = guide = bridge = null; targets = []; holes = []; dyn = []; jawBodies = []; balls?.dispose(); balls = null; scene.remove(prizeRoot); prizeRoot = new THREE.Group(); scene.add(prizeRoot); deco.clear();
+  const M = MODES[mode]; cabinet.setMode(!!M.chute); newWorld(M.chute); crane.pos.set(M.arm === 'scoop' ? -2.4 : 0, restY(), 0); crane.prev.copy(crane.pos); crane.setOpenAll(1); crane.jaw = 1; crane.setArm(M.arm); modePrize = null;
   if (mode === 'normal') {
     const lay = [[2, 2.45, -1.75, -0.35], [0, -2.5, -1.45, 0.35], [6, -0.15, -1.75, 0.05], [5, 1.15, -1.0, -0.15], [1, -1.0, 0.2, 0.3], [4, 0.75, 1.35, -0.15], [3, -1.25, 1.95, 0.8], [7, 2.65, 0.95, -0.3], [8, 2.2, 2.35, 0]];
     for (const [i, x, z, r] of lay) targets.push(addBody(PRIZES[i].make(), { ...PRIZES[i], kind: 'prize' }, x, 0.03, z, r)); showInfo(M.desc + ' 想定販売価格は獲得時に表示。');
+  } else if (mode === 'hook') {
+    const lay = [[7, -0.55, -0.35, 0.1], [1, 1.5, 0.75, -0.15], [6, 0.75, -1.75, 0.12], [2, 2.95, -1.2, 0.05], [4, -2.3, -1.5, 0.18]];
+    for (const [i, x, z, r] of lay) { const p = PRIZES[i], m = p.make(), top = p.dim ? p.dim[1] : new THREE.Box3().setFromObject(m).max.y - 0.03, ring = makeRing(top); m.add(ring); const t = addBody(m, { ...p, kind: 'prize', ad: 2.5 }, x, 0.03, z, r); t.ring = ring; t.ringTop = top - t.base; t.twist = 0; t.yaw0 = r; targets.push(t); } showInfo(M.desc + ' 重い景品ほど、浅い掛かりでは外れます。');
   } else if (mode === 'bridge') {
     const p = modePrize = PRIZES[2], Y = 2.3; // 棒の上面の高さ
     for (const z of [-0.88, 0.88]) { const b = cyl(0.085, 0.085, HX * 2 - 0.1, metal.chrome, 0, Y - 0.085, z); b.rotation.z = Math.PI / 2; deco.add(b); const rb = cyl(0.093, 0.093, 4.4, new THREE.MeshStandardMaterial({ color: 0xe06a2c, roughness: 0.85 }), 0, Y - 0.085, z); rb.rotation.z = Math.PI / 2; deco.add(rb);
@@ -102,22 +125,27 @@ function setup() {
     const sl = mesh(new THREE.BoxGeometry(HX * 2 - 0.1, 0.06, HZ * 2), new THREE.MeshPhysicalMaterial({ color: 0xf6d9c4, roughness: 0.4, clearcoat: 0.6 }), 0, 0.42, -0.1, false); sl.rotation.x = 0.12; deco.add(sl);
     world.createCollider(RAPIER.ColliderDesc.cuboid(HX, 0.03, HZ).setTranslation(0, 0.42, -0.1).setRotation(new THREE.Quaternion().setFromAxisAngle(V(1, 0, 0), 0.12)).setFriction(0.4)); spawnBridge(); infoPrize();
   } else {
-    const tako = mode === 'takoyaki', y = 0.66, x0 = 0.25, x1 = HX - 0.02, z0 = -1.15, z1 = HZ - 0.03; modePrize = PRIZES[tako ? 0 : 2];
-    if (tako) for (let r = 0; r < 3; r++) for (let c = 0; c < 4; c++) holes.push({ x: 0.9 + c * 0.97, z: -0.35 + r * 1.2, r: 0.345, win: r === 1 && c === 2, filled: false }); else holes.push({ x: 2.35, z: 1.1, r: 0.62, win: true });
+    const tako = mode === 'takoyaki', { x0, x1, z0, z1, y } = BD; modePrize = PRIZES[tako ? 0 : 2]; const tilt = Math.atan(BD.s);
+    if (tako) for (let r = 0; r < 3; r++) for (let c = 0; c < 6; c++) holes.push({ x: 0.17 + c * 0.76, z: -0.3 + r * 1.3, r: r === 1 && c === TUNE_COL ? TUNE.takoR : 0.34, win: r === 1 && c === TUNE_COL }); else holes.push({ x: TUNE.ballX, z: TUNE.ballZ, r: TUNE.ballR, win: true });
     const iron = new THREE.MeshStandardMaterial({ color: tako ? 0x3a3634 : 0xf4ead8, metalness: tako ? 0.55 : 0, roughness: tako ? 0.5 : 0.35 });
     plate(x0, x1, z0, z1, y, holes, iron, 0.14, new THREE.MeshStandardMaterial({ color: tako ? 0xb5402f : 0xe0392c, roughness: 0.45, side: THREE.DoubleSide }));
-    for (const h of holes) { const m = h.win ? metal.gold : new THREE.MeshStandardMaterial({ color: 0x25211f, metalness: 0.6, roughness: 0.45 });
-      const ring = mesh(new THREE.TorusGeometry(h.r + 0.02, h.win ? 0.05 : 0.028, 12, 44), m, h.x, y, h.z); ring.rotation.x = Math.PI / 2; deco.add(ring);
-      deco.add(mesh(new THREE.CylinderGeometry(h.r, h.r * (tako ? 0.55 : 1), tako ? 0.44 : 0.62, 32, 1, true), new THREE.MeshStandardMaterial({ color: h.win ? 0xc98a22 : 0x1d1a19, roughness: 0.6, metalness: 0.5, side: THREE.BackSide }), h.x, tako ? 0.42 : 0.33, h.z, false), mesh(new THREE.CircleGeometry(h.r * (tako ? 0.6 : 1), 28).rotateX(-Math.PI / 2), new THREE.MeshStandardMaterial({ color: h.win ? 0xe5a42c : 0x1a1716, roughness: 0.6 }), h.x, tako ? 0.21 : 0.02, h.z, false)); }
-    if (tako) fixed((x1 - x0) / 2, 0.1, (z1 - z0) / 2, (x0 + x1) / 2, 0.1, (z0 + z1) / 2, { r: 0.1 });
-    const wh = holes.find(h => h.win), lab = mesh(new THREE.PlaneGeometry(0.72, 0.27).rotateX(-Math.PI / 2), new THREE.MeshStandardMaterial({ map: canvasTex(256, 96, (x, w, h) => { x.fillStyle = '#e8463a'; x.fillRect(0, 0, w, h); x.strokeStyle = '#ffe08a'; x.lineWidth = 8; x.strokeRect(6, 6, w - 12, h - 12); x.fillStyle = '#fff'; x.font = '900 52px "Noto Sans JP","Hiragino Sans",sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillText('当たり', w / 2, h / 2 + 3); }), roughness: 0.5 }), wh.x, y + 0.008, wh.z + (tako ? 0.6 : 0.92), false); deco.add(lab);
-    fence(0.05, 0.75, z1 - z0, x0 - 0.02, y - 0.1, (z0 + z1) / 2); fence(x1 - x0, 0.75, 0.05, (x0 + x1) / 2, y - 0.1, z0 - 0.02); fence(0.05, 1.3, z0 + HZ, x0 - 0.02, 0, (z0 - HZ) / 2);
+    fixed(0.04, y / 2, (z1 - z0) / 2, x0 + 0.04, y / 2 - 0.02, (z0 + z1) / 2, { f: 0.1 });
+    for (const h of holes) { const hy = boardY(h.x), m = h.win ? metal.gold : new THREE.MeshStandardMaterial({ color: 0x25211f, metalness: 0.6, roughness: 0.45 }), D = 0.46;
+      const ring = mesh(new THREE.TorusGeometry(h.r + 0.02, h.win ? Math.max(0.035, tako ? TUNE.takoRim : TUNE.ballRim) : 0.026, 12, 44), m, h.x, hy, h.z); ring.rotation.set(Math.PI / 2, tilt, 0, 'ZXY'); ring.rotation.set(Math.PI / 2, 0, 0); ring.rotateY(tilt); deco.add(ring);
+      deco.add(mesh(new THREE.CylinderGeometry(h.r, h.r * 0.7, D, 32, 1, true), new THREE.MeshStandardMaterial({ color: h.win ? 0xc98a22 : 0x1d1a19, roughness: 0.6, metalness: 0.5, side: THREE.BackSide }), h.x, hy - D / 2, h.z, false), mesh(new THREE.CircleGeometry(h.r * 0.75, 28).rotateX(-Math.PI / 2), new THREE.MeshStandardMaterial({ color: h.win ? 0xe5a42c : 0x1a1716, roughness: 0.6 }), h.x, hy - D + 0.01, h.z, false)); fixed(h.r + 0.05, 0.05, h.r + 0.05, h.x, hy - D - 0.05, h.z, { r: 0 });
+      const rim = h.win ? (tako ? TUNE.takoRim : TUNE.ballRim) : 0; if (rim) for (let i = 0; i < 20; i++) { const a = i / 20 * Math.PI * 2, R1 = h.r + rim * 0.6; world.createCollider(RAPIER.ColliderDesc.cuboid(rim * 0.55, rim, R1 * 0.17).setTranslation(h.x + Math.cos(a) * R1, hy + Math.cos(a) * R1 * BD.s, h.z + Math.sin(a) * R1).setRotation(_q.setFromAxisAngle(V(0, 1, 0), -a)).setRestitution(0.5).setFriction(0.2)); } } // 当たり穴の盛り上がった縁
+    if (!tako) for (const [x, z] of TUNE.pins) { const c = cyl(0.045, 0.045, 0.42, metal.chrome, x, boardY(x) + 0.2, z, 16), k = mesh(new THREE.SphereGeometry(0.075, 14, 10), metal.gold, x, boardY(x) + 0.42, z); deco.add(c, k); world.createCollider(RAPIER.ColliderDesc.cylinder(0.3, 0.05).setTranslation(x, boardY(x) + 0.28, z).setRestitution(0.5).setFriction(0.1)); }
+    for (const wh of holes.filter(h => h.win)) { const lab = mesh(new THREE.PlaneGeometry(0.6, 0.225).rotateX(-Math.PI / 2), new THREE.MeshStandardMaterial({ map: canvasTex(256, 96, (x, w, h) => { x.fillStyle = '#e8463a'; x.fillRect(0, 0, w, h); x.strokeStyle = '#ffe08a'; x.lineWidth = 8; x.strokeRect(6, 6, w - 12, h - 12); x.fillStyle = '#fff'; x.font = '900 52px "Noto Sans JP","Hiragino Sans",sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillText('当たり', w / 2, h / 2 + 3); }), roughness: 0.5 }), wh.x, boardY(wh.x) + 0.012, wh.z + (tako ? 0.62 : 0.66), false); lab.rotation.z = tilt; deco.add(lab); }
+    fence(x1 - x0, 1.6, 0.05, (x0 + x1) / 2, y - 0.1, z0 - 0.02); fence(0.05, 2.3, z0 + HZ, x0 - 0.02, 0, (z0 - HZ) / 2, 0);
+    const rim = new THREE.MeshPhysicalMaterial({ color: tako ? 0xb5402f : 0x2f8fb0, roughness: 0.4, clearcoat: 0.6 }), pw = HX + x0; skirt(pw, 1.05, -HX + pw / 2, -HZ + 0.42, Math.PI, rim); skirt(pw, 1.05, -HX + pw / 2, HZ - 0.42, 0, fenceM); skirt(HZ * 2, 0.8, -HX + 0.2, 0, -Math.PI / 2, rim);
     const px = 2.4, pz = -2.2; deco.add(cyl(0.95, 1.02, 0.55, new THREE.MeshPhysicalMaterial({ color: 0xe0392c, roughness: 0.3, clearcoat: 1 }), px, 0.28, pz, 56)); const tr = mesh(new THREE.TorusGeometry(0.95, 0.035, 10, 56), metal.gold, px, 0.555, pz); tr.rotation.x = Math.PI / 2; deco.add(tr); const pm = modePrize.make(); pm.position.set(px, 0.57, pz); pm.rotation.y = -0.15; deco.add(pm);
-    const n = 40; for (let i = 0; i < n; i++) { const m = mesh(ballGeo, ballMat(mode, i % 5), 0, 0.27, 0), g = new THREE.Group(); g.add(m); m.rotation.set(R(0, 6), R(0, 6), 0); const l = Math.floor(i / 35); targets.push(addBody(g, BALL, -4 + (i % 7) * 0.62 + R(-0.02, 0.02) + l * 0.2, 0.05 + l * 0.7, -2.6 + Math.floor((i % 35) / 7) * 1.15 + R(-0.2, 0.2))); } infoPrize();
+    spawnBalls(); buildJaws(); infoPrize();
   }
-  for (let i = 0; i < 100; i++) world.step(); readBodies(); readBodies(); for (const t of dyn) { t.obj.position.copy(t.p); t.obj.quaternion.copy(t.q); } setMsg('1回¥100。アームを動かして「つかむ」を押してね。'); acc = 0;
+  for (let i = 0; i < 160; i++) world.step(); readBodies(); readBodies(); drawBodies(1); setMsg('1回¥100。アームを動かして「つかむ」を押してね。'); acc = 0;
 }
-const infoPrize = () => showInfo(`景品：${modePrize.name}（想定販売価格 ${yen(modePrize.price)}） ${MODES[mode].desc}`);
+const TUNE_COL = 1; // 当たり穴の列（放す範囲の真下を避けた、坂の下寄り）
+const infoPrize = () => showInfo(`景品：${modePrize.name}（想定販売価格 ${yen(modePrize.price)}・約${modePrize.g}g） ${MODES[mode].desc}`);
+function drawBodies(f) { for (const t of dyn) { t.obj.position.lerpVectors(t.pp, t.p, f); t.obj.quaternion.slerpQuaternions(t.pq, t.q, f); if (t.ring) t.ring.rotation.y += (t.twist - t.ring.rotation.y) * 0.2; if (balls) balls.setMatrixAt(t.idx, _m.compose(_e.set(0, 0, 0).add(t.obj.position), t.obj.quaternion, ONE)); } if (balls) balls.instanceMatrix.needsUpdate = true; }
 function spawnBridge() { const m = makeBridgeBox(), h = new THREE.Group(); m.rotation.x = -Math.PI / 2; m.position.set(0, BRIDGE_DIM[2] / 2, BRIDGE_DIM[1] / 2); h.add(m); const t = addBody(h, { ...PRIZES[2], kind: 'bridge', shape: 'box', dim: [BRIDGE_DIM[0], BRIDGE_DIM[2], BRIDGE_DIM[1]], fr: 0.5 }, R(-0.5, 0.5), 2.32, R(-0.06, 0.06), R(-0.05, 0.05)); t.size = 1.5; targets = [t]; bridge = { t }; }
 
 // ================= ループ・補間 =================
@@ -130,107 +158,147 @@ const moveClaw = (x, y, z, dur) => { const s = crane.pos.clone(), e = V(x, y, z)
 const openClaw = (v = 1, dur = 0.35) => { const s = [...crane.open]; return tween(dur, k => { crane.open = s.map(o => o + (v - o) * k); }); };
 const ray = (x, z, y = crane.pos.y - 0.2) => { const h = world.castRay(new RAPIER.Ray({ x, y, z }, { x: 0, y: -1, z: 0 }), 9, true); return h ? y - h.timeOfImpact : 0; };
 
-const _p = V(), _q = new THREE.Quaternion(), _e = V(), _d = new THREE.Quaternion();
 function stepPhysics(dt) {
-  crane.sync(dt);
+  crane.sync(dt); moveJaws();
   if (pushing) for (const t of dyn) { // 下降中・閉じ中の爪が隣の景品を押しのける
-    if (!t.body || (hold && hold.t === t)) continue; for (let i = 0; i < 3; i++) for (const k of [1, 0.6]) { crane.fingerPoint(i, k, undefined, _p); if (t.col.containsPoint(_p)) { const c = t.body.translation(), m = t.body.mass(), dx = c.x - _p.x, dz = c.z - _p.z, l = Math.hypot(dx, dz) || 1; t.body.applyImpulseAtPoint({ x: dx / l * m * 0.32, y: 0, z: dz / l * m * 0.32 }, _p, true); } }
+    if (!t.body || (hold && hold.t === t)) continue; for (let i = 0; i < 3; i++) for (const k of [1, 0.6]) { crane.fingerPoint(i, k, undefined, _p); if (t.col.containsPoint(_p)) { const c = t.body.translation(), m = Math.sqrt(t.body.mass()) * 0.9, dx = c.x - _p.x, dz = c.z - _p.z, l = Math.hypot(dx, dz) || 1; t.body.applyImpulseAtPoint({ x: dx / l * m * 0.32, y: 0, z: dz / l * m * 0.32 }, _p, true); } }
   }
   if (hold) { // 保持中: 掴んだ瞬間の相対姿勢をバネ的に追従 → 揺れ・傾き・滑りが自然に出る
-    const { t, off, rot } = hold; hold.sink += hold.sinkV * dt; hold.tilt += hold.tiltV * dt; hold.seat = Math.min(1, hold.seat + dt * 1.8);
-    _p.copy(off); _p.x *= 1 - hold.seat * 0.55; _p.z *= 1 - hold.seat * 0.55; _p.y -= hold.sink; _p.applyMatrix4(crane.claw.matrixWorld); const b = t.body, c = b.translation(), k = 22;
+    const { t, off, rot } = hold; hold.sink += hold.sinkV * dt; hold.tilt += (hold.tiltV + (hold.tiltTo - hold.tilt) * (hold.tilt < hold.tiltTo ? 3 : 0)) * dt; hold.seat = Math.min(1, hold.seat + dt * 1.8);
+    _p.copy(off); if (!hold.hook) { _p.x *= 1 - hold.seat * 0.55; _p.z *= 1 - hold.seat * 0.55; } _p.y -= hold.sink; const src = hold.hook ? crane.hook : crane.claw; _p.applyMatrix4(src.matrixWorld); const b = t.body, c = b.translation(), k = 22;
     _e.set(_p.x - c.x, _p.y - c.y, _p.z - c.z).multiplyScalar(k).clampLength(0, 14); b.setLinvel(_e, true);
-    _q.copy(crane.claw.quaternion).multiply(_d.setFromAxisAngle(hold.axis, hold.tilt * hold.seat)).multiply(rot); const r = b.rotation(); _d.set(-r.x, -r.y, -r.z, r.w).premultiply(_q); if (_d.w < 0) _d.set(-_d.x, -_d.y, -_d.z, -_d.w); b.setAngvel({ x: _d.x * 22, y: _d.y * 22, z: _d.z * 22 }, true);
+    src.getWorldQuaternion(_q).multiply(_d.setFromAxisAngle(hold.axis, hold.tilt * hold.seat)).multiply(rot); const r = b.rotation(); _d.set(-r.x, -r.y, -r.z, r.w).premultiply(_q); if (_d.w < 0) _d.set(-_d.x, -_d.y, -_d.z, -_d.w); b.setAngvel({ x: _d.x * 22, y: _d.y * 22, z: _d.z * 22 }, true);
   }
   if (guide?.t.body) { const { t, x, z, k } = guide, c = t.body.translation(), v = t.body.linvel(); t.body.setLinvel({ x: v.x + ((x - c.x) * k - v.x) * 0.16, y: v.y, z: v.z + ((z - c.z) * k - v.z) * 0.16 }, true); }
   world.step();
 }
 function readBodies() {
-  for (const t of dyn) { t.pp.copy(t.p); t.pq.copy(t.q); const c = t.body.translation(), r = t.body.rotation(); t.p.set(c.x, c.y, c.z); t.q.set(r.x, r.y, r.z, r.w);
+  for (const t of dyn) { t.pp.copy(t.p); t.pq.copy(t.q); if (t.scoop && t.body.isSleeping()) continue; const c = t.body.translation(), r = t.body.rotation(); t.p.set(c.x, c.y, c.z); t.q.set(r.x, r.y, r.z, r.w);
     const vy = t.body.linvel().y; if (t.vy < -3.2 && vy > t.vy + 2.6 && !t.quiet) { audio.play(t.kind === 'ball' ? 'bounce' : 'thud'); } t.vy = vy; }
   for (const t of [...dyn]) {
-    if (mode === 'normal' && !t.taken && t.p.y < -0.95) { t.taken = true; cabinet.bumpFlap(); if (hold?.t === t) hold = null; if (guide?.t === t) guide = null; removeBody(t); winPrize(t); }
+    if (MODES[mode].chute && !t.taken && t.p.y < -0.95) { t.taken = true; cabinet.bumpFlap(); if (hold?.t === t) hold = null; if (guide?.t === t) guide = null; removeBody(t); winPrize(t); }
     else if (t.p.y < -4 || Math.abs(t.p.x) > HX + 1 || Math.abs(t.p.z) > HZ + 1 || t.p.y > 12) { t.body.setTranslation(t.home, true); t.body.setLinvel({ x: 0, y: 0, z: 0 }, true); }
   }
 }
 const held = new Set(), vel = { x: 0, z: 0 };
 function tick(dt) {
   for (const w of [...tweens]) { w.t += dt; const k = Math.min(1, w.t / w.dur); w.fn(w.e(k), k); if (k >= 1 || w.cond?.()) { tweens.delete(w); w.res(); } }
-  if (!busy) { const g = (a, b) => (held.has(a) ? 1 : 0) - (held.has(b) ? 1 : 0), a = 1 - Math.exp(-dt * 11); vel.x += (g('right', 'left') * 2.6 - vel.x) * a; vel.z += (g('front', 'back') * 2.6 - vel.z) * a; crane.pos.x = clamp(crane.pos.x + vel.x * dt, -LIM.x, LIM.x); crane.pos.z = clamp(crane.pos.z + vel.z * dt, LIM.z0, LIM.z1); } else vel.x = vel.z = 0;
+  if (!busy) { const g = (a, b) => (held.has(a) ? 1 : 0) - (held.has(b) ? 1 : 0), a = 1 - Math.exp(-dt * 11); vel.x += (g('right', 'left') * 2.6 - vel.x) * a; vel.z += (g('front', 'back') * 2.6 - vel.z) * a; crane.pos.x = clamp(crane.pos.x + vel.x * dt, xMin(), xMax()); crane.pos.z = clamp(crane.pos.z + vel.z * dt, LIM.z0, LIM.z1); } else vel.x = vel.z = 0;
   acc += dt; let n = 0; const h = 1 / 60; while (acc >= h && n++ < 5) { stepPhysics(h); readBodies(); acc -= h; } if (n >= 5) acc = 0;
-  const f = acc / h; for (const t of dyn) { t.obj.position.lerpVectors(t.pp, t.p, f); t.obj.quaternion.slerpQuaternions(t.pq, t.q, f); }
+  if (DEBUG !== 'logic') drawBodies(acc / h);
   audio.motor(crane.speed > 0.15 ? crane.speed : 0);
 }
 
 // ================= 1プレイ =================
-// Internal power model. Deliberately never rendered in the UI.
-function powerParams() { const invested = spentByMode[mode] || 0, boost = Math.min(0.62, invested / 900); return { grip: 0.34 + boost, lift: 0.38 + boost * 0.9, move: 0.42 + boost * 0.85 }; }
 function nearestTarget() { let best = null, bd = 1e9; for (const t of targets) { if (t.taken || !t.body) continue; const d = Math.hypot(t.p.x - crane.pos.x, t.p.z - crane.pos.z); if (d < bd) { bd = d; best = t; } } return { best, bd }; }
 /** 爪を 1 本ずつ、景品の表面に当たって少し食い込むまで閉じる */
 async function closeOn(t, dur = 0.55) {
   const s = [...crane.open], stop = [false, false, false], bite = t?.soft ? 0.055 : 0.012;
   await tween(dur, k => { for (let i = 0; i < 3; i++) { if (stop[i]) continue; const o = s[i] * (1 - k); if (t?.body && [1, 0.6, 0].some(q => t.col.containsPoint(crane.fingerPoint(i, q, o, _p)))) { stop[i] = true; crane.open[i] = Math.max(0, o - bite); } else crane.open[i] = o; } }, k => k); audio.play('clamp');
 }
-function attach(t) { const inv = crane.claw.matrixWorld.clone().invert(), off = t.p.clone().applyMatrix4(inv), rot = crane.claw.quaternion.clone().invert().multiply(t.q); const ax = V(-off.z, 0, off.x); if (ax.length() < 0.05) ax.set(R(-1, 1), 0, R(-1, 1)); hold = { t, off, rot, sink: 0, sinkV: 0, tilt: 0, tiltV: 0, seat: 0, axis: ax.normalize() }; t.quiet = true; }
+function attach(t, tiltTo = 0) { const inv = crane.claw.matrixWorld.clone().invert(), off = t.p.clone().applyMatrix4(inv), rot = crane.claw.quaternion.clone().invert().multiply(t.q); const ax = V(-off.z, 0, off.x); if (ax.length() < 0.05) ax.set(R(-1, 1), 0, R(-1, 1)); hold = { t, off, rot, sink: 0, sinkV: 0, tilt: 0, tiltV: 0, seat: 0, tiltTo, axis: ax.normalize() }; t.quiet = true; }
 function detach() { if (!hold) return null; const t = hold.t; hold = null; t.quiet = false; t.vy = 0; if (t.body) t.body.setAngvel({ x: R(-0.8, 0.8), y: R(-0.8, 0.8), z: R(-0.8, 0.8) }, true); return t; }
 /** 爪からずるっと抜けて落ちる */
 async function slip() { if (!hold) return; hold.sinkV = 0.75; hold.tiltV = R(0.7, 1.3); audio.play('slip'); const s = [...crane.open]; await tween(0.42, k => { crane.open = s.map((o, i) => o + k * (i === 1 ? 0.22 : 0.1)); }, k => k); detach(); }
 const settled = t => !t.body || (Math.hypot(...Object.values(t.body.linvel())) < 0.08 && Math.hypot(...Object.values(t.body.angvel())) < 0.12);
 
 async function winPrize(p) {
-  won.push({ name: p.name, price: p.price, img: thumb(p) }); updateStats(); audio.play('win'); burst(); toast(p); setMsg(`獲得！ ${p.name}（想定販売価格 ${yen(p.price)}）`);
-  if (mode === 'normal' && targets.every(t => t.taken)) setTimeout(() => setMsg('景品を全部取った！「終了・結果」を見てみよう。'), 1800);
+  credit[mode] = 0; won.push({ name: p.name, price: p.price, img: thumb(p) }); updateStats(); audio.play('win'); burst(); toast(p); setMsg(`獲得！ ${p.name}（想定販売価格 ${yen(p.price)}）`);
+  if (MODES[mode].chute && targets.every(t => t.taken)) setTimeout(() => setMsg('景品を全部取った！「終了・結果」を見てみよう。'), 1800);
 }
 function dropHeight(t) { let y = MIN_Y; const { x, z } = crane.pos; for (const [a, b] of [[0, 0], [0.2, 0], [-0.2, 0], [0, 0.2], [0, -0.2]]) y = Math.max(y, ray(x + a, z + b) + 0.4); return Math.min(y, REST_Y); }
 
 async function play() {
-  if (busy || $('result').open) return; busy = true; lockUI(true); audio.unlock(); audio.play('coin'); cabinet.dropLamp && (lampT = 1);
-  spent += 100; spentByMode[mode] = (spentByMode[mode] || 0) + 100; updateStats(); const sx = crane.pos.x, sz = crane.pos.z, gen = world; startPos.copy(crane.pos);
+  if (busy || $('result').open) return; busy = true; lockUI(true); audio.unlock(); audio.play('coin');
+  spent += 100; credit[mode] = (credit[mode] || 0) + 100; updateStats(); const sx = crane.pos.x, sz = crane.pos.z, gen = world, top = restY(); lastPlay = { mode, result: '' };
   try {
     if (mode === 'bridge') { await playBridge(sx, sz); return; }
+    if (MODES[mode].arm === 'scoop') { await playScoop(sx, sz, gen); return; }
     if (!nearestTarget().best) { setMsg('取るものが残っていないよ。「最初から」で並べ直せます。'); return; }
-    setMsg('アーム下降中…'); const y = dropHeight(); pushing = true; await moveClaw(sx, y, sz, 0.35 + (REST_Y - y) / 3.4); pushing = false; await wait(0.12);
-    const { best: t, bd } = nearestTarget(); if (!t) return; const near = bd <= t.size; await closeOn(near ? t : null);
-    const p = powerParams(), align = clamp(1 - bd / (t.size * 0.95), 0, 1), gripChance = clamp(p.grip * align - (t.weight - 0.6) * 0.18, 0, 0.97); await wait(0.18);
-    if (Math.random() > gripChance) {
-      if (near && t.body) { // 少し持ち上がってから滑り落ちる
-        attach(t); const up = 0.15 + align * R(0.25, 1.1), m = moveClaw(sx, Math.min(REST_Y, y + up), sz, 0.3 + up * 0.55); await m; await slip(); setMsg('つかんだけど、力が足りずに滑った…');
-      } else { pushing = true; await wait(0.1); pushing = false; setMsg('位置がずれていて、つかみ損ねた。重心の真上を狙おう。'); }
-      const m = moveClaw(sx, REST_Y, sz, 0.9); openClaw(1, 0.5); await m; return;
-    }
-    attach(t); setMsg('つかんだ！ そのまま…'); if (gen !== world) return;
-    const holdOK = Math.random() <= clamp(p.move - (t.weight - 0.6) * 0.28, 0.08, 0.97), inLift = !holdOK && Math.random() < 0.5 - (p.lift - p.move) * 0.5;
-    if (inLift) { const m = moveClaw(sx, REST_Y, sz, 1.25 + (REST_Y - y) * 0.12); await wait(R(0.5, 1)); await slip(); setMsg('あっ、持ち上げ中に滑り落ちた…'); await m; await openClaw(); return; }
-    await moveClaw(sx, REST_Y, sz, 1.0 + (REST_Y - y) * 0.14); await wait(0.15);
-    let dest; const o = hold.off;
-    if (mode === 'normal') dest = { x: CHUTE.cx - o.x * 0.45, z: CHUTE.cz - o.z * 0.45 };
-    else if (mode === 'ball') dest = { x: holes[0].x, z: holes[0].z };
-    else dest = { x: clamp(1 + (sx + LIM.x) / (LIM.x) * 2.6, 1, 3.3), z: clamp(sz + 0.75, -0.2, 2) }; // 掴んだ位置で放す位置が変わる
-    const dist = Math.hypot(dest.x - sx, dest.z - sz), dur = 0.7 + dist * 0.26, mv = moveClaw(dest.x, REST_Y, dest.z, dur);
-    if (!holdOK) { await wait(dur * R(0.25, 0.6)); await slip(); setMsg('あっ、運搬中に滑り落ちた…'); await mv; await openClaw(); return; }
-    await mv; await wait(0.35);
-    if (mode === 'normal') { crane.pos.y = REST_Y; await moveClaw(dest.x, 3.7, dest.z, 0.55); guide = { t, x: CHUTE.cx, z: CHUTE.cz, k: 5 }; detach(); await openClaw(1, 0.22); await until(() => t.taken, 1.6);
-      if (!t.taken && t.body) { t.col.setSensor(true); await until(() => t.taken, 1.5); } guide = null; await moveClaw(dest.x, REST_Y, dest.z, 0.5); await wait(0.4); return; }
-    await moveClaw(dest.x, 3.3, dest.z, 0.6);
-    if (mode === 'ball') { const h = holes[0]; guide = { t, x: h.x, z: h.z, k: 4 }; detach(); await openClaw(1, 0.22); await until(() => t.p.y < 0.45, 2.5); guide = null; if (t.p.y >= 0.45) t.body?.setTranslation({ x: h.x, y: 0.4, z: h.z }, true); t.taken = true; await winPrize(modePrize); await moveClaw(dest.x, REST_Y, dest.z, 0.6); await wait(1); returnBall(t); return; }
-    // たこ焼き: 跳ねて転がり、空いている穴に落ち着くまで待つ
-    detach(); t.body.setRotation(t.q, true); t.body.setLinvel({ x: R(-1.3, 1.3), y: 0, z: R(-1.3, 1.3) }, true); await openClaw(1, 0.2); const back = moveClaw(dest.x, REST_Y, dest.z, 0.6);
-    const inHole = () => t.p.y < 0.6 && holes.find(h => !h.filled && Math.hypot(h.x - t.p.x, h.z - t.p.z) < h.r * 0.75); await until(inHole, 3.2); let h = inHole();
-    if (!h && t.p.x > 0.2) { const c = holes.filter(q => !q.filled).sort((a, b) => Math.hypot(a.x - t.p.x, a.z - t.p.z) - Math.hypot(b.x - t.p.x, b.z - t.p.z))[0]; if (c) { guide = { t, x: c.x, z: c.z, k: 3 }; await until(inHole, 2.5); guide = null; if (!inHole()) t.body.setTranslation({ x: c.x, y: 0.5, z: c.z }, true); h = c; } }
-    await back; if (!h) { setMsg('玉がトレイに戻ってしまった…'); return; }
-    h.filled = true; t.taken = true; await wait(0.35); if (h.win) { await winPrize(modePrize); await wait(2.4); if (gen === world) { setup(); setMsg('当たり！ 玉を並べ直しました。もう一度どうぞ。'); } } else setMsg('当たり穴じゃなかった…玉はそのまま残るよ。');
+    await (mode === 'hook' ? playHook(sx, sz) : playClaw(sx, sz));
   } catch (e) { console.error(e); setMsg('アームが止まりました。もう一度「つかむ」を押してください。'); }
-  finally { hold = guide = null; pushing = false; if (crane.pos.y < REST_Y - 0.01) await moveClaw(crane.pos.x, REST_Y, crane.pos.z, 0.5); if (crane.open.some(o => o < 0.99)) await openClaw(1, 0.2); busy = false; lockUI(false); }
+  finally { hold = guide = null; pushing = false; if (crane.pos.y < top - 0.01) await moveClaw(crane.pos.x, top, crane.pos.z, 0.5); if (crane.open.some(o => o < 0.99)) await openClaw(1, 0.2); crane.jaw = 1; busy = false; lockUI(false); }
 }
-function returnBall(t) { if (!t.body) return; t.taken = false; t.body.setTranslation({ x: R(-3.6, -0.8), y: 2.5, z: R(-2, 2) }, true); t.body.setLinvel({ x: 0, y: 0, z: 0 }, true); }
+/** 落とし口の真上で放し、落ちるまで見届ける */
+async function dropInChute(t, y) {
+  const { x, z } = crane.pos; await moveClaw(x, y, z, 0.55); guide = { t, x: CHUTE.cx, z: CHUTE.cz, k: 5 }; detach(); t.col.setSensor(false); await openClaw(1, 0.22); await until(() => t.taken, 1.6);
+  if (!t.taken && t.body) { t.col.setSensor(true); await until(() => t.taken, 1.5); } guide = null; await moveClaw(x, restY(), z, 0.5); await wait(0.4);
+}
+
+// --- 3本爪: 保持力(gf) と 必要な力（重さ×掴みにくさ×重心のずれ）の勝負 ---
+async function playClaw(sx, sz) {
+  setMsg('アーム下降中…'); const y = dropHeight(); pushing = true; await moveClaw(sx, y, sz, 0.35 + (REST_Y - y) / 3.4); pushing = false; await wait(0.12);
+  const { best: t, bd } = nearestTarget(); if (!t) return; const near = bd <= t.size * 0.95; await closeOn(near ? t : null); await wait(0.18);
+  if (!near) { pushing = true; await wait(0.1); pushing = false; lastPlay.result = 'miss'; setMsg('位置がずれていて、つかみ損ねた。'); const m = moveClaw(sx, REST_Y, sz, 0.9); openClaw(1, 0.5); await m; return; }
+  const c = V(t.com[0], 0, t.com[1]).applyQuaternion(t.q).add(t.p), off = Math.hypot(c.x - crane.pos.x, c.z - crane.pos.z), F = armForce(credit[mode], t), j = judge(F, t, off); Object.assign(lastPlay, { name: t.name, stage: F.stage, ratio: j, off, result: j.fail });
+  attach(t, j.tilt);
+  if (j.fail === 'grip') { // 重さに負けて、床から少し浮くだけ
+    const up = 0.08 + 0.5 * j.grip ** 2, m = moveClaw(sx, y + up, sz, 0.3 + up * 0.6); await m; await slip(); setMsg(t.g >= 300 ? '重くて持ち上がらない…。' : 'するっと抜けた…。'); const b = moveClaw(sx, REST_Y, sz, 0.9); openClaw(1, 0.5); await b; return;
+  }
+  setMsg('つかんだ！ そのまま…');
+  if (j.fail === 'tilt') { const m = moveClaw(sx, REST_Y, sz, 1.6); await wait(0.45 + R(0, 0.4)); await slip(); setMsg('重さで傾いて、爪から外れた…。重心を狙おう。'); await m; await openClaw(); return; }
+  if (j.fail === 'lift') { const T = 1.35 + (REST_Y - y) * 0.12, m = moveClaw(sx, REST_Y, sz, T); await wait(T * clamp(0.35 + (j.lift - 0.6) * 1.4, 0.3, 0.85)); await slip(); setMsg('あっ、持ち上げ中に滑り落ちた…'); await m; await openClaw(); return; }
+  await moveClaw(sx, REST_Y, sz, 1.0 + (REST_Y - y) * 0.14); await wait(0.15);
+  if (j.fail === 'carry' && j.carry < 0.85) { await slip(); setMsg('上がりきった所で、爪がゆるんで落ちた…'); await openClaw(); return; }
+  const o = hold.off, dest = { x: CHUTE.cx - o.x * 0.45, z: CHUTE.cz - o.z * 0.45 }, dur = 0.7 + Math.hypot(dest.x - sx, dest.z - sz) * 0.26, mv = moveClaw(dest.x, REST_Y, dest.z, dur);
+  if (j.fail === 'carry') { await wait(dur * clamp((j.carry - 0.85) / 0.15, 0.1, 0.8) * 0.8); await slip(); setMsg('あっ、運搬中に滑り落ちた…'); await mv; await openClaw(); return; }
+  await mv; await wait(0.35); await dropInChute(t, 3.7);
+}
+
+// --- すくい型: 玉(2.7g)には保持力の判定を一切しない。器に乗った分だけ運ばれ、結果は転がり方で決まる ---
+const holeOf = t => holes.find(h => Math.hypot(h.x - t.p.x, h.z - t.p.z) < h.r * 0.7 && t.p.y < boardY(h.x) + 0.05);
+/** 器を開いて玉を放し、全部の玉が穴かプールに落ち着くまで待つ */
+async function releaseBalls(got) {
+  for (const t of got) { t.body.setLinearDamping(0.2); t.body.setAngularDamping(0.6); } // 盤の上ではよく跳ねて転がる。プールに戻ると早く落ち着く
+  lastPlay.carried = got.filter(t => t.p.y > crane.pos.y - 1.8).length; await tween(0.28, k => { crane.jaw = k; }, k => k);
+  const done = t => t.p.x < BD.x0 - 0.1 || (holeOf(t) && Math.hypot(...Object.values(t.body.linvel())) < 0.4); await until(() => got.every(done), 6);
+  for (const t of got) if (!done(t)) { const m = t.body.mass(); t.body.applyImpulse({ x: -2.5 * m, y: 1.5 * m, z: R(-1, 1) * m }, true); } // 引っ掛かった玉は坂を下らせる
+  await until(() => got.every(done), 3); for (const t of got) { t.body.setLinearDamping(BALL.ld); t.body.setAngularDamping(BALL.ad); }
+}
+async function playScoop(sx, sz, gen) {
+  const base = 0.07; setMsg('アーム下降中…'); const y = base + crane.jawDepth(1); await moveClaw(sx, y, sz, 0.35 + (REST_Y - y) / 3.2); await wait(0.15);
+  await tween(1.0, k => { crane.jaw = 1 - k; crane.pos.y = base + crane.jawDepth(); }); audio.play('clamp'); await wait(0.2); await moveClaw(sx, REST_Y, sz, 1.7); await wait(0.15);
+  const got = targets.filter(t => t.p.y > 3); lastPlay.balls = got.length;
+  if (!got.length) { setMsg('玉が爪の外へ逃げた…。玉が重なっている所を狙おう。'); lastPlay.result = 'empty'; await tween(0.3, k => { crane.jaw = k; }); return; }
+  setMsg(`${got.length}個すくった！`);
+  // すくった位置が、そのまま放す位置に対応する
+  const u = (sx - PIT.x0) / (PIT.x1 - PIT.x0), dx = 2.15 + u * 1.55, dz = -0.35 + (sz - LIM.z0) / (LIM.z1 - LIM.z0) * 2.7; await moveClaw(dx, REST_Y, dz, 1.1 + Math.hypot(dx - sx, dz - sz) * 0.3); await wait(0.25);
+  await moveClaw(dx, boardY(dx) + 2.35, dz, 0.7); await wait(0.2);
+  const back = wait(0.7).then(() => moveClaw(sx, REST_Y, sz, 1.8)); await releaseBalls(got); await back; await wait(0.2); if (gen !== world) return; const w = got.find(t => holeOf(t)?.win), inn = got.filter(t => holeOf(t)).length;
+  if (w) { lastPlay.result = 'win'; await winPrize(modePrize); await wait(2.2); if (mode === 'takoyaki') { setup(); setMsg('当たり！ 玉を並べ直しました。もう一度どうぞ。'); } else w.body.setTranslation({ x: R(-3.2, -1.6), y: 2.2, z: R(-1, 1) }, true); return; }
+  lastPlay.result = 'lose'; setMsg(inn ? `${inn}個入ったけど、当たり穴じゃなかった…` : mode === 'ball' ? '穴をそれて、玉が転がって戻った…' : '玉がはねて、穴に入らなかった…');
+}
+
+// --- フック: 鎖の揺れで輪にフックを通す。力は使わず、掛かりの深さだけが頼り ---
+function ringOf(t) { const c = V(0, t.ringTop + RING.lift, 0).applyQuaternion(t.q).add(t.p), n = V(1, 0, 0).applyAxisAngle(V(0, 1, 0), t.twist).applyQuaternion(t.q).setY(0).normalize(); return { c, n, up: V(0, 1, 0).applyQuaternion(t.q).y }; }
+/** 輪の面とフックの位置関係。d: 軸から輪の面まで（0〜針先なら口の中）, lat: 横ずれ */
+function hookRel(t) { const { c, n, up } = ringOf(t), a = crane.hookPoint(0), b = crane.hookPoint(HOOK.tipX), f = b.clone().sub(a).setY(0).normalize(), cos = Math.abs(f.dot(n)), w = c.clone().sub(a).setY(0); const k = w.dot(n) * Math.sign(f.dot(n)) / Math.max(0.3, cos); return { d: k, lat: Math.abs((w.x - f.x * k) * n.z - (w.z - f.z * k) * n.x), cos, up, c, y: a.y }; }
+async function playHook(sx, sz) {
+  setMsg('フック下降中…'); const top = restY(); let t = null, bd = 1e9; for (const q of targets) { if (q.taken || !q.body) continue; const k = Math.hypot(ringOf(q).c.x - sx, ringOf(q).c.z - sz); if (k < bd) { bd = k; t = q; } }
+  const use = bd < 1.1 ? t : null, y = use ? ringOf(use).c.y - 0.1 + HOOK.bowl - HOOK.top : dropHeight() + HOOK.bowl - HOOK.top - 0.2; let hit = false, passed = false; const p0 = crane.pos.clone();
+  if (!use) { await moveClaw(sx, Math.min(top, y), sz, 0.8); await wait(0.2); setMsg('輪に届かなかった…。'); lastPlay.result = 'miss'; await moveClaw(sx, top, sz, 0.8); return; }
+  let stopY = null; const down = 0.4 + (top - y) / 3.0; await tween(down, k => { if (stopY !== null) return; crane.pos.y = p0.y + (y - p0.y) * k; const q = hookRel(t); if (!passed && q.y < q.c.y + RING.r + RING.wire) { passed = true; if (q.d > -0.07 && q.d < HOOK.tipX + 0.07 && q.lat < RING.r + 0.05) { hit = true; stopY = crane.pos.y; } } }, smooth);
+  const knock = k => { t.twist = clamp(t.twist * 0.6 + R(-k, k), -0.7, 0.7); const m = t.body.mass(); t.body.applyImpulse({ x: R(-0.5, 0.5) * m, y: 0, z: R(-0.5, 0.5) * m }, true); audio.play('tick'); }; Object.assign(lastPlay, { name: t.name });
+  if (hit) { knock(0.5); crane.chain.vx *= -0.4; await wait(0.2); lastPlay.result = 'hit'; setMsg('輪の上に当たって、はじかれた…。'); await moveClaw(sx, top, sz, 0.9); return; }
+  await wait(0.12); let rel = null; const ys = crane.pos.y; // 上昇: 釣り針の底が輪の上辺に触れた瞬間に、輪が口の中にあれば掛かる
+  await new Promise(res => { tweens.add({ t: 0, dur: 0.75, fn(k) { crane.pos.y = ys + (top - ys) * 0.45 * k; }, e: k => k * k, cond() { const q = hookRel(t); if (q.y >= q.c.y + RING.r - RING.wire - 0.03) { rel = q; return true; } return false; }, res }); });
+  const depth = rel ? HOOK.tipX - rel.d : 0, ok = rel && rel.d > 0.02 && depth > 0 && rel.up > 0.85 && rel.cos > 0.6 && rel.lat < (RING.r - RING.wire - 0.05) * rel.cos; Object.assign(lastPlay, { d: rel?.d, lat: rel?.lat });
+  if (!ok) { if (rel && rel.lat < 0.4 && Math.abs(rel.d - 0.15) < 0.4) knock(0.35); lastPlay.result = 'pass'; setMsg(rel && rel.lat > 0.2 ? '奥行きがずれて、輪を外れた…。' : '揺れのタイミングが合わず、輪に入らなかった…。'); await moveClaw(sx, top, sz, 0.8); return; }
+  const need = hookNeed(t), m = depth - need, r0 = V(0, t.ringTop + RING.lift + RING.r, 0), rot = crane.hook.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(new THREE.Quaternion().setFromAxisAngle(V(0, 1, 0), t.yaw0));
+  hold = { t, hook: true, rot, off: V(HOOK.tipX / 2, -HOOK.bowl, 0).sub(r0), sink: 0, sinkV: 0, tilt: 0, tiltV: 0, tiltTo: 0, seat: 1, axis: V(0, 0, 1) }; t.quiet = true; audio.play('clamp'); setMsg('掛かった！ そのまま…'); Object.assign(lastPlay, { depth, need });
+  if (m < 0) { const T = 1.5, mv = moveClaw(sx, top, sz, T); await wait(T * clamp(1 + m * 6, 0.25, 0.8)); audio.play('slip'); hold.sinkV = 0.6; await wait(0.12); detach(); lastPlay.result = 'shallow'; setMsg(t.g >= 300 ? '掛かりが浅く、重さで外れた…。' : '掛かりが浅くて外れた…。'); await mv; await until(() => settled(t), 1.5); standUp(t); return; }
+  lastPlay.result = 'win'; await moveClaw(sx, top, sz, 1.5); t.col.setSensor(true); await moveClaw(CHUTE.cx - HOOK.tipX / 2, top, CHUTE.cz, 1 + Math.hypot(CHUTE.cx - sx, CHUTE.cz - sz) * 0.32); await wait(0.5); await dropInChute(t, top - 0.5);
+}
+/** 倒れて輪が使えなくなった景品は、その場で起こす */
+function standUp(t) { if (!t.body || V(0, 1, 0).applyQuaternion(t.q).y > 0.93) return; t.body.setTranslation({ x: t.home.x, y: t.home.y + 0.05, z: t.home.z }, true); t.body.setRotation(new THREE.Quaternion().setFromAxisAngle(V(0, 1, 0), t.yaw0), true); t.body.setLinvel({ x: 0, y: 0, z: 0 }, true); t.body.setAngvel({ x: 0, y: 0, z: 0 }, true); t.twist = 0; setMsg('景品が倒れたので、係員が立て直しました。'); }
 
 async function playBridge(sx, sz) {
-  const { t } = bridge, y = Math.max(dropHeight(), 3.3); setMsg('アーム下降中…'); pushing = false; await moveClaw(sx, y, sz, 0.35 + (REST_Y - y) / 3); const p = powerParams();
+  const { t } = bridge, y = Math.max(dropHeight(), 3.3); setMsg('アーム下降中…'); pushing = false; await moveClaw(sx, y, sz, 0.35 + (REST_Y - y) / 3); const F = armForce(credit.bridge, t), step = BRIDGE_STEP[F.stage] * 480 / t.g; lastPlay.stage = F.stage;
   // 爪が箱のどこに掛かるか: 箱ローカルでの最寄り点までの距離で判定
   const loc = V(sx, t.p.y, sz).sub(t.p).applyQuaternion(t.q.clone().invert()), hx = BRIDGE_DIM[0] / 2, hz = BRIDGE_DIM[1] / 2, dx = Math.max(0, Math.abs(loc.x) - hx), dz = Math.max(0, Math.abs(loc.z) - hz), miss = Math.hypot(dx, dz), align = clamp(1 - miss / 1.1, 0, 1); await closeOn(align > 0 ? t : null, 0.5);
   if (align > 0.05) {
-    const push = (0.10 + p.grip * 0.22) * (0.35 + align) * (Math.random() < 0.18 ? 0.35 : 1), end = clamp(loc.z / hz, -1, 1), sideX = clamp(loc.x / hx, -1, 1), dirZ = Math.abs(end) < 0.12 ? (Math.random() < 0.5 ? -1 : 1) * 0.35 : -Math.sign(end) * (0.45 + Math.abs(end) * 0.55);
-    const p0 = t.p.clone(), q0 = t.q.clone(), yaw = -sideX * Math.sign(end || 1) * push * 0.75, lift = 0.1 + Math.abs(end) * 0.2 * (0.5 + p.lift), ax = V(1, 0, 0).applyQuaternion(q0).setY(0).normalize(), fz = V(0, 0, 1).applyQuaternion(q0).setY(0).normalize(), axis = V(0, 1, 0), tgt = V(), qt = new THREE.Quaternion(), Tm = 0.75;
+    const push = step * (0.35 + align) * (Math.random() < 0.18 ? 0.35 : 1), end = clamp(loc.z / hz, -1, 1), sideX = clamp(loc.x / hx, -1, 1), dirZ = Math.abs(end) < 0.12 ? (Math.random() < 0.5 ? -1 : 1) * 0.35 : -Math.sign(end) * (0.45 + Math.abs(end) * 0.55);
+    const p0 = t.p.clone(), q0 = t.q.clone(), yaw = -sideX * Math.sign(end || 1) * push * 0.75, lift = 0.1 + Math.abs(end) * 0.2 * (F.stage === 'strong' ? 1.1 : F.stage === 'mid' ? 0.85 : 0.7), ax = V(1, 0, 0).applyQuaternion(q0).setY(0).normalize(), fz = V(0, 0, 1).applyQuaternion(q0).setY(0).normalize(), axis = V(0, 1, 0), tgt = V(), qt = new THREE.Quaternion(), Tm = 0.75;
     const drive = k => { if (!t.body) return; const up = Math.sin(Math.min(1, k * 1.25) * Math.PI) * lift; tgt.copy(p0).addScaledVector(fz, dirZ * push * 0.72 * k).addScaledVector(ax, -sideX * push * 0.35 * k); tgt.y += up * 0.62; qt.copy(q0).premultiply(_d.setFromAxisAngle(ax, -Math.sign(end || 1) * up * 0.5)).premultiply(new THREE.Quaternion().setFromAxisAngle(axis, yaw * k)); const c = t.body.translation(), r = t.body.rotation(); t.body.setLinvel({ x: (tgt.x - c.x) * 20, y: (tgt.y - c.y) * 20, z: (tgt.z - c.z) * 20 }, true); _d.set(-r.x, -r.y, -r.z, r.w).premultiply(qt); if (_d.w < 0) _d.set(-_d.x, -_d.y, -_d.z, -_d.w); t.body.setAngvel({ x: _d.x * 30, y: _d.y * 30, z: _d.z * 30 }, true); };
     const cy = crane.pos.y; await tween(Tm, k => { drive(k); crane.pos.y = cy + Math.sin(Math.min(1, k * 1.25) * Math.PI) * lift * 0.9; }, k => k); audio.play('tick');
   } else await wait(0.2);
@@ -265,7 +333,7 @@ $('drop').addEventListener('click', play);
 Object.entries(MODES).forEach(([k, v]) => { const b = document.createElement('button'); b.textContent = v.label; b.setAttribute('aria-pressed', k === mode); b.onclick = () => { if (busy || k === mode) return; mode = k; document.querySelectorAll('#modes button').forEach(x => x.setAttribute('aria-pressed', x === b)); setup(); }; $('modes').append(b); });
 document.querySelectorAll('[data-cam]').forEach(b => { b.onclick = () => setView(b.dataset.cam); });
 $('sound').onclick = () => { audio.unlock(); const v = audio.toggle(); $('sound').setAttribute('aria-pressed', v); $('sound').textContent = v ? '音 ON' : '音 OFF'; };
-function resetAll() { if (busy) return; spent = 0; won = []; spentByMode = {}; updateStats(); setup(); }
+function resetAll() { if (busy) return; spent = 0; won = []; credit = {}; updateStats(); setup(); }
 $('reset').onclick = resetAll;
 $('end').onclick = () => {
   if (busy) return; const total = won.reduce((s, p) => s + p.price, 0), diff = total - spent, mx = Math.max(total, spent, 1);
@@ -284,7 +352,13 @@ function quality(ms) { // 重い端末では段階的に負荷を下げる
 function loop(now) { requestAnimationFrame(loop); const raw = now - last, dt = Math.min(0.05, raw / 1000); last = now; if (manual) return; if (raw < 200) quality(raw); tick(dt); render(dt, now / 1000); }
 resize(); setup(); updateStats(); tick(0); if (!DEBUG) render(0, 0); $('loading').remove(); requestAnimationFrame(loop);
 
-if (DEBUG) window.__game = { THREE, scene, camera, crane, cabinet, FIELD, PRIZES, renderer, get dyn() { return dyn; }, get targets() { return targets; }, get won() { return won; }, get busy() { return busy; }, get spent() { return spent; }, get holes() { return holes; }, get mode() { return mode; }, get hold() { return hold; }, play, setView: k => { setView(k); snapView = true; }, invest: n => { spentByMode[mode] = n; },
+if (DEBUG) window.__game = { THREE, scene, camera, crane, cabinet, FIELD, PRIZES, renderer, get dyn() { return dyn; }, get targets() { return targets; }, get won() { return won; }, get credit() { return credit; }, get busy() { return busy; }, get spent() { return spent; }, get holes() { return holes; }, get mode() { return mode; }, get hold() { return hold; }, play, setView: k => { setView(k); snapView = true; }, invest: n => { credit[mode] = n; }, TUNE, BRIDGE_STEP, held, HOOK, ringOf, ceiling, setup, get last() { return lastPlay; }, get balls() { return targets; },
   manual: v => { manual = v; }, async advance(s) { for (let i = 0; i < s * 60; i++) { tick(1 / 60); await null; await null; await null; await null; } }, draw: (dt = 1 / 60) => render(dt, performance.now() / 1000),
+  /** 盤面だけの検査: k 個の玉を器に入れて (dx,dz) で放す。プールの玉は取り除いてある前提 */
+  clearPit() { for (const t of [...targets]) removeBody(t); targets = []; },
+  async boardTest(dx, dz, k) {
+    crane.pos.set(dx, boardY(dx) + 2.35, dz); crane.jaw = 0; crane.sync(0); moveJaws(true); await this.advance(0.1); const got = []; for (let i = 0; i < k; i++) { const t = addBody(new THREE.Group(), BALL, dx + (i > 1 ? 0.25 : R(-0.02, 0.02)), crane.pos.y - 1.38 + (i > 1 ? 0.45 : 0), dz + (i % 2 ? 0.28 : -0.28) + R(-0.02, 0.02)); t.idx = 0; got.push(t); targets.push(t); } await this.advance(0.5);
+    let end = false; releaseBalls(got).then(() => { end = true; }); let n = 0; while (!end && n++ < 200) await this.advance(0.1); await this.advance(0.2); const win = got.some(t => holeOf(t)?.win); for (const t of [...targets]) if (!holeOf(t) || holeOf(t).win) { removeBody(t); targets.splice(targets.indexOf(t), 1); } return { win, filled: targets.length, end };
+  },
   /** 床・空中の格子点がカメラから不透明物に遮られず見えるか */
   sight() { updateCamera(0); camera.updateMatrixWorld(); scene.updateMatrixWorld(true); const rc = new THREE.Raycaster(), solid = []; cabinet.root.traverseVisible(o => { if (!o.isMesh) return; const m = Array.isArray(o.material) ? o.material[0] : o.material; if (!m.transparent || m.opacity > 0.4) solid.push(o); }); let n = 0, ok = 0, off = 0; const bad = []; for (let x = -4.3; x <= 4.31; x += 0.43) for (let z = -3; z <= 3.01; z += 0.5) for (const y of [0.15, 1.5, 3, 5]) { const p = V(x, y, z), q = p.clone().project(camera); n++; if (Math.abs(q.x) > 1 || Math.abs(q.y) > 1) { off++; continue; } const d = p.clone().sub(camera.position), L = d.length(); rc.set(camera.position, d.normalize()); rc.far = L - 0.05; rc.near = 0.1; rc.intersectObjects(solid, false).length ? bad.push([x, y, z].map(v => +v.toFixed(1))) : ok++; } return { n, ok, off, bad: bad.slice(0, 6), nbad: bad.length }; } };
