@@ -5,7 +5,7 @@ import { Crane, REST_Y, MIN_Y, HOOK, SCOOP } from './crane.js';
 import { PRIZES, BRIDGE_DIM, RING, makeRing, makeBridgeBox, hullPoints, furMeshes } from './prizes.js';
 import { canvasTex } from './textures.js';
 import { audio } from './audio.js';
-import { armForce, judge, slipSpeed, hookNeed, ceiling, BRIDGE_STEP, HOOK_RISE, SLIP, ARM } from './balance.js';
+import { armForce, judge, slipSpeed, hookNeed, ceiling, BRIDGE_STEP, JAW, HOOK_RISE, SLIP, ARM } from './balance.js';
 
 const $ = id => document.getElementById(id), clamp = THREE.MathUtils.clamp, yen = n => '¥' + n.toLocaleString(), V = (x, y, z) => new THREE.Vector3(x, y, z), R = (a, b) => a + Math.random() * (b - a);
 const DEBUG = new URLSearchParams(location.search).get('debug'); // 開発用: shot=手動描画 / logic=描画なし
@@ -70,7 +70,7 @@ const MODES = {
   normal: { label: '通常クレーン', chute: true, arm: 'claw', desc: '景品をつかんで、左手前の落とし口へ運ぼう。' },
   ball: { label: 'ボール穴落とし', arm: 'scoop', desc: 'ボールをすくって、坂の上で放そう。跳ねて金色の穴に入れば獲得。' },
   takoyaki: { label: 'たこ焼き', arm: 'scoop', desc: '玉をすくって、18個のうち1つの当たり穴に入れよう。' },
-  bridge: { label: '橋渡し', arm: 'claw', desc: '2本の棒に乗った箱をずらして、すき間から落とそう。' },
+  bridge: { label: '橋渡し', arm: 'claw2', desc: '箱の端を2本爪で押して寄せ、棒のすき間から落とそう。' },
   hook: { label: 'フック釣り', chute: true, arm: 'hook', desc: '鎖を揺らし、輪の左側からフックを通して釣り上げよう。' },
 };
 let mode = 'normal', prizeRoot = new THREE.Group(), deco = new THREE.Group(), targets = [], spent = 0, won = [], credit = {}, busy = false, holes = [], modePrize = null, bridge = null, hold = null, guide = null, pushing = false, balls = null, jawBodies = [], cradle = '', lastPlay = {};
@@ -183,7 +183,7 @@ function steadyBalls() {
 }
 
 function stepPhysics(dt) {
-  crane.sync(dt); moveJaws(); if (cradle) steadyBalls();
+  crane.sync(dt); moveJaws(); if (bridge?.jaw) pushBox(dt); if (cradle) steadyBalls();
   if (pushing) for (const t of dyn) { // 下降中・閉じ中の爪が隣の景品を押しのける
     if (!t.body || (hold && hold.t === t)) continue; for (let i = 0; i < 3; i++) for (const k of [1, 0.6]) { crane.fingerPoint(i, k, undefined, _p); if (t.col.containsPoint(_p)) { const c = t.body.translation(), m = Math.sqrt(t.body.mass()) * 0.9, dx = c.x - _p.x, dz = c.z - _p.z, l = Math.hypot(dx, dz) || 1; t.body.applyImpulseAtPoint({ x: dx / l * m * 0.32, y: 0, z: dz / l * m * 0.32 }, _p, true); } }
   }
@@ -257,7 +257,7 @@ async function play() {
     if (!nearestTarget().best) { setMsg('取るものが残っていないよ。「最初から」で並べ直せます。'); return; }
     await (mode === 'hook' ? playHook(sx, sz) : playClaw(sx, sz)); if (mode === 'hook') tidyHooks(); if (mode === 'normal' && lastPlay.where) { const t = nearestLoose(); if (t) await until(() => settled(t), 1.5); tidyPrizes(); }
   } catch (e) { console.error(e); setMsg('アームが止まりました。もう一度「つかむ」を押してください。'); }
-  finally { hold = guide = null; cradle = ''; pushing = false; if (crane.pos.y < top - 0.01) await moveClaw(crane.pos.x, top, crane.pos.z, 0.5); if (crane.open.some(o => o < 0.99)) await openClaw(1, 0.2); crane.jaw = 1; busy = false; lockUI(false); }
+  finally { hold = guide = null; if (bridge) bridge.jaw = null; cradle = ''; pushing = false; if (crane.pos.y < top - 0.01) await moveClaw(crane.pos.x, top, crane.pos.z, 0.5); if (crane.open.some(o => o < 0.99)) await openClaw(1, 0.2); crane.jaw = 1; busy = false; lockUI(false); }
 }
 /** 落とし口の真上で放し、落ちるまで見届ける */
 async function dropInChute(t, y) {
@@ -347,19 +347,39 @@ function standUp(t) {
   t.body.setLinvel({ x: 0, y: 0, z: 0 }, true); t.body.setAngvel({ x: 0, y: 0, z: 0 }, true); t.twist = 0; setMsg('景品が倒れたり動いたりしたので、係員が立て直しました。');
 }
 
+// --- 橋渡し: 2本爪。横ずれと回転は、爪先が箱に当たった点へ力を加え、棒との摩擦も含めて物理エンジンに解かせる ---
+const JZ = [-0.13, 0, 0.13];
+/** 閉じる爪が箱を押す。先に当たった片爪が箱を寄せ、反対の爪も当たると釣り合って止まる。端に当たるほど向きも変わる */
+function pushBox(dt) {
+  const { t, F, hit } = bridge.jaw, cmd = bridge.jaw.cmd, m = V(), d = V(); if (!t.body) return;
+  for (const i of [0, 1]) {
+    const inside = o => { let n = 0; m.set(0, 0, 0); for (const z of JZ) if (t.col.containsPoint(crane.tip2(i, o, z, _p))) { m.add(_p); n++; } if (n) m.divideScalar(n); return n; };
+    d.copy(crane.tip2(i, 0)).sub(crane.tip2(i, 1)).setY(0).normalize(); let o = cmd, k = 0, down = 0;
+    if (bridge.jaw.top[i]) { crane.tip2(i, cmd, 0, _p); _p.y -= 0.07; if (t.col.containsPoint(_p)) { m.copy(_p); k = JAW.drag; down = JAW.press; hit[i] = 0.01; } } // 箱の上に乗った爪は、上面を引きずる
+    else { while (o < 1 && inside(o)) o += 0.08; while (o > cmd && !inside(o - 0.01)) o -= 0.01; if (o > cmd) { o = Math.min(1, o); inside(o - 0.01); k = Math.min(1, (o - cmd) / 0.1); hit[i] = 1; } else hit[i] = 0; }
+    crane.open[i] = o; if (!k) continue;
+    const c = t.body.translation(), w = t.body.angvel(), l = t.body.linvel(), v = (l.x + w.y * (m.z - c.z)) * d.x + (l.z - w.y * (m.x - c.x)) * d.z, f = F * k * clamp(1 - v / JAW.speed, 0, 1) * dt; // 押す速さが上がるほど力が抜ける
+    t.body.applyImpulseAtPoint({ x: d.x * f, y: -F * down * dt, z: d.z * f }, { x: m.x, y: m.y, z: m.z }, true);
+  }
+}
+const yawOf = t => { const f = V(0, 0, 1).applyQuaternion(t.q); return Math.atan2(f.x, f.z); };
 async function playBridge(sx, sz) {
-  const { t } = bridge, y = Math.max(dropHeight(), 3.3); setMsg('アーム下降中…'); pushing = false; await moveClaw(sx, y, sz, 0.35 + (REST_Y - y) / 3); const F = armForce(credit.bridge, t), step = BRIDGE_STEP[F.stage] * 480 / t.g; lastPlay.stage = F.stage;
-  // 爪が箱のどこに掛かるか: 箱ローカルでの最寄り点までの距離で判定
-  const loc = V(sx, t.p.y, sz).sub(t.p).applyQuaternion(t.q.clone().invert()), hx = BRIDGE_DIM[0] / 2, hz = BRIDGE_DIM[1] / 2, dx = Math.max(0, Math.abs(loc.x) - hx), dz = Math.max(0, Math.abs(loc.z) - hz), miss = Math.hypot(dx, dz), align = clamp(1 - miss / 1.1, 0, 1); await closeOn(align > 0 ? t : null, 0.5);
-  if (align > 0.05) {
-    const push = step * (0.35 + align) * (Math.random() < 0.18 ? 0.35 : 1), end = clamp(loc.z / hz, -1, 1), sideX = clamp(loc.x / hx, -1, 1), dirZ = Math.abs(end) < 0.12 ? (Math.random() < 0.5 ? -1 : 1) * 0.35 : -Math.sign(end) * (0.45 + Math.abs(end) * 0.55);
-    const p0 = t.p.clone(), q0 = t.q.clone(), yaw = -sideX * Math.sign(end || 1) * push * 0.75, lift = 0.16 + Math.abs(end) * 0.3 * (F.stage === 'strong' ? 1.1 : F.stage === 'mid' ? 0.85 : 0.7), ax = V(1, 0, 0).applyQuaternion(q0).setY(0).normalize(), fz = V(0, 0, 1).applyQuaternion(q0).setY(0).normalize(), axis = V(0, 1, 0), tgt = V(), qt = new THREE.Quaternion(), Tm = 0.75;
-    const drive = k => { if (!t.body) return; const up = Math.sin(Math.min(1, k * 1.25) * Math.PI) * lift; tgt.copy(p0).addScaledVector(fz, dirZ * push * 0.72 * k).addScaledVector(ax, -sideX * push * 0.35 * k); tgt.y += up * 0.62; qt.copy(q0).premultiply(_d.setFromAxisAngle(ax, -Math.sign(end || 1) * up * 0.5)).premultiply(new THREE.Quaternion().setFromAxisAngle(axis, yaw * k)); const c = t.body.translation(), r = t.body.rotation(); t.body.setLinvel({ x: (tgt.x - c.x) * 20, y: (tgt.y - c.y) * 20, z: (tgt.z - c.z) * 20 }, true); _d.set(-r.x, -r.y, -r.z, r.w).premultiply(qt); if (_d.w < 0) _d.set(-_d.x, -_d.y, -_d.z, -_d.w); t.body.setAngvel({ x: _d.x * 30, y: _d.y * 30, z: _d.z * 30 }, true); };
+  const { t } = bridge, tipY = 1.61, p00 = t.p.clone(), yaw0 = yawOf(t), hx = BRIDGE_DIM[0] / 2, hz = BRIDGE_DIM[1] / 2; setMsg('アーム下降中…');
+  const tops = [1, -1].map(s => Math.max(...JZ.map(z => ray(sx + s * 1.107, sz + z)))), top = tops.map(y => y > t.p.y + 0.2), y = Math.min(REST_Y, (top.some(Boolean) ? Math.max(...tops) + 0.02 : t.p.y - 0.02) + tipY); // 爪の真下に箱があれば、上に乗って止まる
+  await moveClaw(sx, y, sz, 0.35 + (REST_Y - y) / 3); await wait(0.2); const F = armForce(credit.bridge, t), step = BRIDGE_STEP[F.stage] * 480 / t.g; lastPlay.stage = F.stage;
+  const jaw = bridge.jaw = { t, F: JAW.push * F.grip / ARM.weak.grip, cmd: 1, top, hit: [0, 0] }; await tween(0.9, k => { jaw.cmd = 1 - k; }, k => k); await wait(0.1); bridge.jaw = null; audio.play('clamp');
+  const loc = V(sx, t.p.y, sz).sub(t.p).applyQuaternion(t.q.clone().invert()), grip = Math.floor(jaw.hit[0]) + Math.floor(jaw.hit[1]), k = grip === 2 ? 1 : grip ? JAW.single : 0; lastPlay.grip = grip;
+  if (k) { // 挟んだ端を持ち上げて下ろす。箱は長い辺の向きに、持ち上げた端と反対側へ少し滑る。片爪だけだと持ち上がりは小さい
+    const push = step * k * 1.35 * (Math.random() < 0.18 ? 0.35 : 1), end = clamp(loc.z / hz, -1, 1), dirZ = Math.abs(end) < 0.12 ? (Math.random() < 0.5 ? -1 : 1) * 0.35 : -Math.sign(end) * (0.45 + Math.abs(end) * 0.55);
+    const p0 = t.p.clone(), q0 = t.q.clone(), lift = k * (0.16 + Math.abs(end) * 0.3 * (F.stage === 'strong' ? 1.1 : F.stage === 'mid' ? 0.85 : 0.7)), ax = V(1, 0, 0).applyQuaternion(q0).setY(0).normalize(), fz = V(0, 0, 1).applyQuaternion(q0).setY(0).normalize(), tgt = V(), qt = new THREE.Quaternion(), Tm = 0.75;
+    const drive = k => { if (!t.body) return; const up = Math.sin(Math.min(1, k * 1.25) * Math.PI) * lift; tgt.copy(p0).addScaledVector(fz, dirZ * push * 0.72 * k); tgt.y += up * 0.62; qt.copy(q0).premultiply(_d.setFromAxisAngle(ax, -Math.sign(end || 1) * up * 0.5)); const c = t.body.translation(), r = t.body.rotation(); t.body.setLinvel({ x: (tgt.x - c.x) * 20, y: (tgt.y - c.y) * 20, z: (tgt.z - c.z) * 20 }, true); _d.set(-r.x, -r.y, -r.z, r.w).premultiply(qt); if (_d.w < 0) _d.set(-_d.x, -_d.y, -_d.z, -_d.w); t.body.setAngvel({ x: _d.x * 30, y: _d.y * 30, z: _d.z * 30 }, true); };
     const cy = crane.pos.y; await tween(Tm, k => { drive(k); crane.pos.y = cy + Math.sin(Math.min(1, k * 1.25) * Math.PI) * lift * 0.9; }, k => k); audio.play('tick');
   } else await wait(0.2);
-  const m = moveClaw(sx, REST_Y, sz, 1); openClaw(1, 0.45); await m; await until(() => settled(t) || t.p.y < 1.2, 2.2);
+  openClaw(1, 0.45); await wait(0.2); const m = moveClaw(sx, REST_Y, sz, 1); await m; await until(() => settled(t) || t.p.y < 1.2, 2.2);
+  const mx = t.p.x - p00.x, turn = yawOf(t) - yaw0; Object.assign(lastPlay, { dx: mx, dz: t.p.z - p00.z, turn });
   if (t.p.y < 2) { setMsg('箱が棒の間から落ちた！'); await until(() => settled(t), 1.2); t.taken = true; cabinet.bumpFlap(); await winPrize(modePrize); await wait(2); removeBody(t); spawnBridge(); }
-  else setMsg(align < 0.25 ? '爪が箱にあまり掛からなかった。箱の端を狙おう。' : '少しずれた。同じ端を持ち上げ続けると、反対側へずれていくよ。');
+  else if (Math.abs(V(0, 0, 1).applyQuaternion(t.q).y) > 0.2) setMsg('箱が傾いて、棒に引っかかった！ あと一押し。');
+  else setMsg(jaw.hit.every(h => !h) ? '爪が箱に掛からなかった。箱の端を狙おう。' : Math.abs(mx) > 0.02 || Math.abs(turn) > 0.02 ? `箱が${mx > 0 ? '右' : '左'}へ少し寄った。寄せるほど向きも変わっていくよ。` : k ? '少しずれた。左右にずらしてつかむと、片方の爪で箱を寄せられるよ。' : '箱はほとんど動かなかった。もう少し端を狙うか、左右にずらしてみよう。');
 }
 
 // ================= 演出 =================
@@ -407,7 +427,7 @@ function quality(ms) { // 重い端末では段階的に負荷を下げる
 function loop(now) { requestAnimationFrame(loop); const raw = now - last, dt = Math.min(0.05, raw / 1000); last = now; if (manual) return; if (raw < 200) quality(raw); tick(dt); render(dt, now / 1000); }
 resize(); setup(); updateStats(); tick(0); if (!DEBUG) render(0, 0); $('loading').remove(); requestAnimationFrame(loop);
 
-if (DEBUG) window.__game = { THREE, scene, camera, crane, cabinet, FIELD, PRIZES, renderer, get dyn() { return dyn; }, get targets() { return targets; }, get won() { return won; }, get credit() { return credit; }, get busy() { return busy; }, get spent() { return spent; }, get holes() { return holes; }, get mode() { return mode; }, get hold() { return hold; }, play, setView: k => { setView(k); snapView = true; }, invest: n => { credit[mode] = n; }, TUNE, BRIDGE_STEP, SLIP, ARM, held, HOOK, ringOf, ceiling, setup, get last() { return lastPlay; }, get balls() { return targets; },
+if (DEBUG) window.__game = { THREE, scene, camera, crane, cabinet, FIELD, PRIZES, renderer, get dyn() { return dyn; }, get targets() { return targets; }, get won() { return won; }, get credit() { return credit; }, get busy() { return busy; }, get spent() { return spent; }, get holes() { return holes; }, get mode() { return mode; }, get hold() { return hold; }, play, setView: k => { setView(k); snapView = true; }, invest: n => { credit[mode] = n; }, TUNE, JAW, BRIDGE_STEP, SLIP, ARM, held, HOOK, ringOf, ceiling, setup, get last() { return lastPlay; }, get balls() { return targets; },
   manual: v => { manual = v; }, async advance(s) { for (let i = 0; i < s * 60; i++) { tick(1 / 60); await null; await null; await null; await null; } }, draw: (dt = 1 / 60) => render(dt, performance.now() / 1000),
   /** 盤面だけの検査: k 個の玉を器に入れて (dx,dz) で放す。プールの玉は取り除いてある前提 */
   clearPit() { for (const t of [...targets]) removeBody(t); targets = []; },

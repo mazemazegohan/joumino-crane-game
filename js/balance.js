@@ -33,5 +33,10 @@ export const slipSpeed = (ratio, sway) => { const over = (1 + SLIP.sway * sway) 
 export const hookNeed = t => 0.124 + 0.07 * t.g / 500 + Math.abs(gauss()) * 0.02;
 /** 上昇だけなら、この割合の深さで足りる。残りは移動の揺れで外れる */
 export const HOOK_RISE = 0.45;
-/** 橋渡し: 1手で箱(480g)がずれる量 */
+/**
+ * 橋渡しの2本爪が箱の横腹を押す力。push: 弱アームの力（箱と棒の摩擦に近い大きさ。端なら動き、重心の真横ではほぼ動かない）
+ * speed: 押しながら進める速さの上限 / drag: 爪が箱の上に乗ったとき、上面を引きずる力の比 / press: 同じく真下へ押す力の比
+ */
+export const JAW = { push: 18, speed: 0.3, drag: 1.1, press: 0.3, single: 0.5 };
+/** 橋渡し: 1手で箱(480g)が前後にずれる量 */
 export const BRIDGE_STEP = { weak: 0.037, mid: 0.05, strong: 0.09 };

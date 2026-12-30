@@ -9,6 +9,8 @@ const rot = (v, a) => new THREE.Vector2(v.x * Math.cos(a) - v.y * Math.sin(a), v
 export const SCOOP = { px: 0.14, py: -0.26, cy: -0.86, r: 0.57, len: 1.16, open: 0.86, thick: 0.05 };
 // フック: 鎖の付け根からの距離。bowl=釣り針の底, tip=針先（+x 向きに口が開く）
 export const HOOK = { top: -0.34, bowl: 1.15, tipX: 0.24, tipUp: 0.17 };
+// 橋渡し用の2本爪: 左右に開き、箱(幅1.25)の両脇をまたげる。tip の開き幅は中心から 1.11（開）〜0.35（閉）
+export const TWO = { up: new THREE.Vector2(0.55, -0.45), lo: new THREE.Vector2(-0.6, -1.05), a1: 0.4, a2: 0.14, wid: 0.34 };
 const A1 = o => o * 0.52, A2 = o => o * 0.17;
 
 export class Crane {
@@ -52,6 +54,13 @@ export class Crane {
       const rod = cyl(0.022, 0.022, 1, metal.alu, 0, 0, 0, 10); h.add(rod); // 開閉リンク
       return { h, a, e, rod, ang: i * Math.PI * 2 / 3 + Math.PI / 6 };
     });
+    // 2本爪: 太い腕の先に、内向きの幅広い爪板
+    const two = this.two = new THREE.Group(); u.add(two); two.add(rbox(1.0, 0.16, 0.34, metal.alu, 0, -0.2, 0, 0.04));
+    const up2 = ex(ribbon([[0, 0], [0.32, -0.12], [TWO.up.x, TWO.up.y]], t => 0.17 - 0.03 * t), 0.06), lo2 = ex(ribbon([[0, 0], [0.05, -0.4], [-0.03, -0.78], [-0.24, -0.99], [TWO.lo.x + 0.03, TWO.lo.y]], t => 0.17 - 0.07 * t), 0.14), tip2 = ex(ribbon([[-0.2, -0.965], [-0.36, -1.02], [TWO.lo.x, TWO.lo.y]], t => 0.1 - 0.05 * t), TWO.wid);
+    this.jaws2 = [0, Math.PI].map(ang => {
+      const h = new THREE.Group(); h.rotation.y = -ang; two.add(h); const a = new THREE.Group(); a.position.set(S.x, S.y, 0); h.add(a); a.add(mesh(up2, metal.chrome, 0, 0, 0.11), mesh(up2, metal.chrome, 0, 0, -0.11), pin(0.06, 0.36, metal.dark, 0, 0));
+      const e = new THREE.Group(); e.position.set(TWO.up.x, TWO.up.y, 0); a.add(e); e.add(mesh(lo2, metal.chrome), mesh(tip2, rub), pin(0.08, 0.36, metal.gold, 0, 0), pin(0.038, 0.4, metal.dark, 0, 0)); return { a, e, ang };
+    });
     this.buildScoop(u); this.buildHook(u); this.setArm('claw');
   }
   buildScoop(u) {
@@ -81,7 +90,7 @@ export class Crane {
     const w = H.tipX, c = -H.bowl + w / 2, pts = [[0, -end], [0, c + 0.06]]; for (let i = 0; i <= 8; i++) { const a = Math.PI + i / 8 * Math.PI; pts.push([w / 2 + Math.cos(a) * w / 2, c + Math.sin(a) * w / 2]); } pts.push([w + 0.02, -H.bowl + H.tipUp + 0.06]);
     g.add(mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts.map(p => new THREE.Vector3(...p, 0))), 60, 0.036, 12), metal.gold), mesh(new THREE.SphereGeometry(0.045, 14, 10), metal.gold, w + 0.02, -H.bowl + H.tipUp + 0.06, 0)); const eye = mesh(new THREE.TorusGeometry(0.06, 0.02, 8, 20), metal.gold, 0, -end + 0.03, 0); g.add(eye);
   }
-  setArm(a) { this.arm = a; this.claw3.visible = a === 'claw'; this.scoop.visible = a === 'scoop'; this.hook.visible = a === 'hook'; Object.assign(this.chain, { x: 0, z: 0, vx: 0, vz: 0 }); this.sync(0); }
+  setArm(a) { this.arm = a; this.claw3.visible = a === 'claw'; this.two.visible = a === 'claw2'; this.scoop.visible = a === 'scoop'; this.hook.visible = a === 'hook'; Object.assign(this.chain, { x: 0, z: 0, vx: 0, vz: 0 }); this.sync(0); }
   /** フック底から見た点（ワールド）。along: 口の向きへの距離 */
   hookPoint(along = 0, up = 0, out = new THREE.Vector3()) { return out.set(along, -HOOK.bowl + up, 0).applyMatrix4(this.hook.matrixWorld); }
   /** シェルの刃先の深さ（ユニット中心からの距離） */
@@ -90,6 +99,10 @@ export class Crane {
   fingerPoint(i, t = 1, open = this.open[i], out = new THREE.Vector3()) {
     const mid = t > 0.75 ? LO : t > 0.4 ? new THREE.Vector2(-0.48, -0.9) : new THREE.Vector2(-0.05, -0.5), a1 = A1(open), e = rot(UP, a1), p = rot(mid, a1 + A2(open)), r = S.x + e.x + p.x, y = S.y + e.y + p.y, f = this.fingers[i].ang;
     return out.set(Math.cos(f) * r, y, Math.sin(f) * r).applyMatrix4(this.claw.matrixWorld);
+  }
+  /** 2本爪の爪先（ワールド座標）。i: 0=右 1=左 / dz: 爪板の幅方向のずれ */
+  tip2(i, open = this.open[i], dz = 0, out = new THREE.Vector3()) {
+    const a = TWO.a1 * open, e = rot(TWO.up, a), p = rot(TWO.lo, a + TWO.a2 * open), s = i ? -1 : 1; return out.set(s * (S.x + e.x + p.x), S.y + e.y + p.y, dz).applyMatrix4(this.claw.matrixWorld);
   }
   setOpenAll(v) { this.open = [v, v, v]; }
   sync(dt) {
@@ -106,6 +119,7 @@ export class Crane {
     const L = PIVOT_Y - p.y, rx = -s.z, rz = s.x; this.wire.position.set(p.x, PIVOT_Y, p.z); this.wire.rotation.set(rx, 0, rz); this.wire.scale.set(1, Math.max(0.1, L - 0.45), 1);
     this.claw.rotation.set(rx, s.tw, rz); this.claw.position.set(0, -L, 0).applyEuler(this.wire.rotation).add(this.wire.position);
     this.fingers.forEach((f, i) => { const o = this.open[i]; f.a.rotation.z = A1(o); f.e.rotation.z = A2(o); const q = rot(new THREE.Vector2(0.3, -0.26), A1(o)).add(S), b = new THREE.Vector2(0.1, -0.29), d = q.clone().sub(b); f.rod.position.set((q.x + b.x) / 2, (q.y + b.y) / 2, 0); f.rod.scale.y = d.length(); f.rod.rotation.z = Math.atan2(d.y, d.x) - Math.PI / 2; });
+    this.jaws2.forEach((f, i) => { f.a.rotation.z = TWO.a1 * this.open[i]; f.e.rotation.z = TWO.a2 * this.open[i]; });
     this.jaws.forEach(j => { j.g.rotation.z = j.s * SCOOP.open * this.jaw; }); this.hook.rotation.set(-this.chain.z, 0, this.chain.x);
     this.claw.updateMatrixWorld(true);
   }
