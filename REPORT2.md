@@ -1,5 +1,7 @@
 # 作り込み第2弾 結果報告（2026-12-29）
 
+> **訂正（2026-12-30）**: 下表のボールとたこ焼きの数値は、器が玉に触れない状態で測っていた。測り直した値は [REPORT3.md](REPORT3.md) にある。
+
 公開先: https://mazemazegohan.github.io/joumino-crane-game/
 調査の根拠: [docs/research2.md](docs/research2.md)
 

@@ -13,7 +13,7 @@ const A1 = o => o * 0.52, A2 = o => o * 0.17;
 
 export class Crane {
   constructor(scene) {
-    this.pos = new THREE.Vector3(0, REST_Y, 0); this.open = [1, 1, 1]; this.sway = { x: 0, z: 0, vx: 0, vz: 0, tw: 0, vt: 0 }; this.prev = this.pos.clone(); this.vel = new THREE.Vector3(); this.speed = 0; this.arm = 'claw'; this.jaw = 1; this.chain = { x: 0, z: 0, vx: 0, vz: 0 };
+    this.pos = new THREE.Vector3(0, REST_Y, 0); this.open = [1, 1, 1]; this.sway = { x: 0, z: 0, vx: 0, vz: 0, tw: 0, vt: 0 }; this.prev = this.pos.clone(); this.vel = new THREE.Vector3(); this.speed = 0; this.vy = 0; this.arm = 'claw'; this.jaw = 1; this.chain = { x: 0, z: 0, vx: 0, vz: 0 };
     const g = this.root = new THREE.Group(); scene.add(g);
     // 前後レール（固定）
     for (const s of [-1, 1]) { const x = s * (HX - 0.2); g.add(rbox(0.16, 0.24, HZ * 2 - 0.1, metal.alu, x, RAIL_Y, 0, 0.03), rbox(0.05, 0.06, HZ * 2 - 0.1, metal.dark, x - s * 0.1, RAIL_Y, 0, 0.01)); for (const z of [-HZ + 0.25, HZ - 0.25]) g.add(cyl(0.11, 0.11, 0.1, metal.dark, x, RAIL_Y + 0.17, z)); }
@@ -96,7 +96,7 @@ export class Crane {
     const p = this.pos, s = this.sway;
     if (dt > 0) {
       const vx = (p.x - this.prev.x) / dt, vz = (p.z - this.prev.z) / dt, ax = THREE.MathUtils.clamp((vx - this.vel.x) / dt, -26, 26), az = THREE.MathUtils.clamp((vz - this.vel.z) / dt, -26, 26);
-      this.speed = Math.hypot(vx, vz, (p.y - this.prev.y) / dt); this.vel.set(vx, 0, vz); this.prev.copy(p);
+      this.vy = (p.y - this.prev.y) / dt; this.speed = Math.hypot(vx, vz, this.vy); this.vel.set(vx, 0, vz); this.prev.copy(p);
       const L = Math.max(0.9, PIVOT_Y - p.y), w = 24 / L, dmp = this.arm === 'scoop' ? 3.5 : 1.7, kick = this.arm === 'scoop' ? 0.1 : 0.42; // 吊り下げ振り子
       s.vx += (-w * Math.sin(s.x) - ax / L * kick - dmp * s.vx) * dt; s.vz += (-w * Math.sin(s.z) - az / L * kick - dmp * s.vz) * dt; s.x = THREE.MathUtils.clamp(s.x + s.vx * dt, -0.3, 0.3); s.z = THREE.MathUtils.clamp(s.z + s.vz * dt, -0.3, 0.3);
       if (this.arm === 'hook') { const c = this.chain, l = HOOK.bowl, k = 31; c.vx += (-k * Math.sin(c.x) - ax / l - 0.55 * c.vx) * dt; c.vz += (-k * Math.sin(c.z) - az / l - 0.55 * c.vz) * dt; c.x = THREE.MathUtils.clamp(c.x + c.vx * dt, -0.5, 0.5); c.z = THREE.MathUtils.clamp(c.z + c.vz * dt, -0.5, 0.5); } // 鎖: 1往復 約1.1秒
